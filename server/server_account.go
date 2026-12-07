@@ -174,6 +174,16 @@ func (s *Server) handleAccountGet(w http.ResponseWriter, r *http.Request, v *vis
 				})
 			}
 		}
+		revocations, err := s.userManager.TokenRevocations(u.ID)
+		if err != nil {
+			return err
+		}
+		if len(revocations) > 0 {
+			response.TokenRevocations = make([]*apiAccountTokenRevocationResponse, 0, len(revocations))
+			for _, r := range revocations {
+				response.TokenRevocations = append(response.TokenRevocations, newAPIAccountTokenRevocationResponse(r))
+			}
+		}
 		if s.config.TwilioAccount != "" {
 			phoneNumbers, err := s.userManager.PhoneNumbers(u.ID)
 			if err != nil {
@@ -360,6 +370,7 @@ func (s *Server) handleAccountTokenUpdate(w http.ResponseWriter, r *http.Request
 		}
 		return err
 	}
+	s.tokenLifecycleChanged(token)
 	response := &apiAccountTokenResponse{
 		Token:      token.Value,
 		Label:      token.Label,
@@ -379,17 +390,60 @@ func (s *Server) handleAccountTokenDelete(w http.ResponseWriter, r *http.Request
 			return errHTTPBadRequestNoTokenProvided
 		}
 	}
-	if err := s.userManager.RemoveToken(u.ID, token); err != nil {
+	reason := revocationReason(r)
+	revocation, err := s.userManager.RevokeToken(u.ID, token, user.TokenRevocationInput{
+		Reason:          reason,
+		RevokedByUserID: u.ID,
+		RevokedByToken:  u.Token,
+	})
+	if err != nil {
 		if errors.Is(err, user.ErrProvisionedTokenChange) {
 			return errHTTPConflictProvisionedTokenChange
 		}
 		return err
 	}
+	// The database revocation makes every new request fail immediately. Close this credential's
+	// already-open streams on this node too; other tokens/users keep their subscriptions.
+	s.cancelTokenSubscribers(token)
 	logvr(v, r).
 		Tag(tagAccount).
-		Field("token", token).
-		Debug("Deleted token for user %s", u.Name)
-	return s.writeJSON(w, newSuccessResponse())
+		Field("token_prefix", tokenPrefixForLog(token)).
+		Field("reason", reason).
+		Info("Revoked device token for user %s", u.Name)
+	return s.writeJSON(w, &apiAccountTokenRevokeResponse{
+		Success:    true,
+		Revocation: newAPIAccountTokenRevocationResponse(revocation),
+	})
+}
+
+func revocationReason(r *http.Request) string {
+	reason := strings.TrimSpace(r.URL.Query().Get("reason"))
+	if reason == "" {
+		reason = strings.TrimSpace(r.Header.Get("X-Revocation-Reason"))
+	}
+	if len([]rune(reason)) > 200 {
+		reason = string([]rune(reason)[:200])
+	}
+	return reason
+}
+
+func newAPIAccountTokenRevocationResponse(r *user.TokenRevocation) *apiAccountTokenRevocationResponse {
+	response := &apiAccountTokenRevocationResponse{
+		TokenPrefix: r.TokenPrefix,
+		Label:       r.Label,
+		Reason:      r.Reason,
+		RevokedAt:   r.RevokedAt.Unix(),
+	}
+	if !r.Expires.IsZero() && r.Expires.Unix() > 0 {
+		response.Expires = r.Expires.Unix()
+	}
+	if !r.LastAccess.IsZero() && r.LastAccess.Unix() > 0 {
+		response.LastAccess = r.LastAccess.Unix()
+	}
+	if r.LastOrigin.IsValid() && !r.LastOrigin.IsUnspecified() {
+		response.LastOrigin = r.LastOrigin.String()
+	}
+	return response
 }
 
 func (s *Server) handleAccountSettingsChange(w http.ResponseWriter, r *http.Request, v *visitor) error {

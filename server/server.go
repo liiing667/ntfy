@@ -52,43 +52,44 @@ import (
 
 // Server is the main server, providing the UI and API for ntfy
 type Server struct {
-	config            *Config
-	db                *db.DB          // Shared PostgreSQL connection pool (with optional replicas), nil when using SQLite
-	cluster           cluster.Cluster // Fans messages out to peer cluster nodes (nop when not clustered)
-	httpServers       []*http.Server
-	httpsServer       *http.Server
-	httpMetricsServer *http.Server
-	httpProfileServer *http.Server
-	httpClusterServer *http.Server // Dedicated private listener for node-to-node fan-out (experimental-cluster-listen)
-	unixListener      net.Listener
-	adminUnixListener net.Listener // Serves the admin API on the local admin socket, see handleAdminSocket
-	smtpServer        *smtp.Server
-	smtpServerBackend *smtpBackend
-	mailer            mail.Sender
-	topics            map[string]*topic
-	limiter           *limit.Service // Decides on and counts the visitors' usage, keyed by visitor key
-	visitors          *visitorEnv    // Shared by all visitors, which are built per request
-	topicService      *tp.Service    // Cluster-wide topic state: subscriber activity and rate visitors of the UnifiedPush topics
-	ban               *ban.Service   // Abuse ban-feed; nil when the feature is disabled (no ban file)
-	firebaseClient    *firebaseClient
-	twilio            *twilio.Client
-	messages          int64                               // Total number of messages (persisted if messageCache enabled)
-	messagesHistory   []int64                             // Last n values of the messages counter, used to determine rate
-	messagesFlushed   int64                               // Value of the messages counter at the last stats flush; the difference is written as a delta
-	userManager       *user.Manager                       // Might be nil!
-	messageCache      *message.Cache                      // Database that stores the messages
-	webPush           *webpush.Store                      // Database that stores web push subscriptions
-	attachment        *attachment.Store                   // Attachment store (file system or S3)
-	stripe            stripeAPI                           // Stripe API, can be replaced with a mock
-	priceCache        *util.LookupCache[map[string]int64] // Stripe price ID -> price as cents (USD implied!)
-	metricsHandler    http.Handler                        // Handles /metrics if enable-metrics set, and listen-metrics-http not set
-	closeChan         chan bool
-	tail              *message.Tail // Reads what was written, see runTail; nil without a message cache
-	stopOnce          sync.Once
-	stopped           atomic.Bool     // Set by Stop; read by Run, which must not start listeners afterwards
-	streams           *streamRegistry // Open subscriber connections, for Drain
-	readOnly          atomic.Bool     // Second phase of a drain: new subscriptions and publishes get 503 (see Drain)
-	mu                sync.RWMutex
+	config             *Config
+	db                 *db.DB          // Shared PostgreSQL connection pool (with optional replicas), nil when using SQLite
+	cluster            cluster.Cluster // Fans messages out to peer cluster nodes (nop when not clustered)
+	httpServers        []*http.Server
+	httpsServer        *http.Server
+	httpMetricsServer  *http.Server
+	httpProfileServer  *http.Server
+	httpClusterServer  *http.Server // Dedicated private listener for node-to-node fan-out (experimental-cluster-listen)
+	unixListener       net.Listener
+	adminUnixListener  net.Listener // Serves the admin API on the local admin socket, see handleAdminSocket
+	smtpServer         *smtp.Server
+	smtpServerBackend  *smtpBackend
+	mailer             mail.Sender
+	topics             map[string]*topic
+	limiter            *limit.Service // Decides on and counts the visitors' usage, keyed by visitor key
+	visitors           *visitorEnv    // Shared by all visitors, which are built per request
+	topicService       *tp.Service    // Cluster-wide topic state: subscriber activity and rate visitors of the UnifiedPush topics
+	ban                *ban.Service   // Abuse ban-feed; nil when the feature is disabled (no ban file)
+	firebaseClient     *firebaseClient
+	twilio             *twilio.Client
+	messages           int64                               // Total number of messages (persisted if messageCache enabled)
+	messagesHistory    []int64                             // Last n values of the messages counter, used to determine rate
+	messagesFlushed    int64                               // Value of the messages counter at the last stats flush; the difference is written as a delta
+	userManager        *user.Manager                       // Might be nil!
+	messageCache       *message.Cache                      // Database that stores the messages
+	webPush            *webpush.Store                      // Database that stores web push subscriptions
+	attachment         *attachment.Store                   // Attachment store (file system or S3)
+	stripe             stripeAPI                           // Stripe API, can be replaced with a mock
+	priceCache         *util.LookupCache[map[string]int64] // Stripe price ID -> price as cents (USD implied!)
+	metricsHandler     http.Handler                        // Handles /metrics if enable-metrics set, and listen-metrics-http not set
+	closeChan          chan bool
+	tail               *message.Tail // Reads what was written, see runTail; nil without a message cache
+	stopOnce           sync.Once
+	stopped            atomic.Bool     // Set by Stop; read by Run, which must not start listeners afterwards
+	streams            *streamRegistry // Open subscriber connections, for Drain
+	readOnly           atomic.Bool     // Second phase of a drain: new subscriptions and publishes get 503 (see Drain)
+	tokenLifecycleQuit chan struct{}   // Stops the per-connection token expiry/revocation reaper
+	mu                 sync.RWMutex
 }
 
 // handleFunc extends the normal http.HandlerFunc to be able to easily return errors
@@ -295,20 +296,21 @@ func New(conf *Config) (*Server, error) {
 		advertiseURL = "http://" + conf.ClusterListen
 	}
 	s := &Server{
-		config:          conf,
-		db:              pool,
-		messageCache:    messageCache,
-		webPush:         wp,
-		attachment:      attachmentStore,
-		twilio:          twilioClient,
-		mailer:          sender,
-		ban:             banner,
-		topics:          topics,
-		messages:        messages,
-		messagesHistory: []int64{messages},
-		messagesFlushed: messages, // The loaded total is already persisted; only new publishes are deltas
-		stripe:          stripe,
-		streams:         newStreamRegistry(),
+		config:             conf,
+		db:                 pool,
+		messageCache:       messageCache,
+		webPush:            wp,
+		attachment:         attachmentStore,
+		twilio:             twilioClient,
+		mailer:             sender,
+		ban:                banner,
+		topics:             topics,
+		messages:           messages,
+		messagesHistory:    []int64{messages},
+		messagesFlushed:    messages, // The loaded total is already persisted; only new publishes are deltas
+		stripe:             stripe,
+		streams:            newStreamRegistry(),
+		tokenLifecycleQuit: make(chan struct{}),
 	}
 	s.priceCache = util.NewLookupCache(s.fetchStripePrices, conf.StripePriceCacheDuration)
 	var userManager *user.Manager
@@ -397,6 +399,9 @@ func New(conf *Config) (*Server, error) {
 	}
 	if err := s.topicService.Start(context.Background()); err != nil {
 		return nil, err
+	}
+	if s.userManager != nil {
+		go s.runTokenLifecycleReaper()
 	}
 	return s, nil
 }
@@ -633,6 +638,13 @@ func (s *Server) stopBounded() {
 func (s *Server) stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.tokenLifecycleQuit != nil {
+		select {
+		case <-s.tokenLifecycleQuit:
+		default:
+			close(s.tokenLifecycleQuit)
+		}
+	}
 	if s.closeChan != nil {
 		close(s.closeChan) // Ends the background loops first, before what they use closes
 	}

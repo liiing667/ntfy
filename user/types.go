@@ -72,6 +72,32 @@ type TokenUpdate struct {
 	LastOrigin netip.Addr
 }
 
+// TokenRevocation is the durable audit record for a token that was removed. The raw credential
+// is never retained: only its SHA-256 digest and a short non-secret prefix are stored. The
+// tombstone is written in the same transaction that deletes user_token, so a late access update
+// or audit replay can update zero rows and cannot recreate the credential.
+type TokenRevocation struct {
+	TokenHash          string
+	TokenPrefix        string
+	UserID             string
+	Label              string
+	Reason             string
+	RevokedByUserID    string
+	RevokedByTokenHash string
+	Expires            time.Time
+	LastAccess         time.Time
+	LastOrigin         netip.Addr
+	RevokedAt          time.Time
+}
+
+// TokenRevocationInput describes who/why a token is being revoked. RevokedByToken, when set, is
+// the raw management credential used for the request and is stored only as a hash.
+type TokenRevocationInput struct {
+	Reason          string
+	RevokedByUserID string
+	RevokedByToken  string
+}
+
 // MagicLinkKind discriminates the two link-token flows stored in the user_magic_link table.
 type MagicLinkKind string
 
@@ -406,6 +432,8 @@ type queries struct {
 	deleteAllToken             string
 	deleteExpiredTokens        string
 	deleteExcessTokens         string
+	insertTokenRevocation      string
+	selectTokenRevocations     string
 
 	// Tier queries
 	insertTier           string

@@ -36,6 +36,7 @@ type topic struct {
 
 type topicSubscriber struct {
 	user         *user.User // The user as of subscribing, nil if anonymous; lets a re-check authorize without the database
+	token        string     // Raw bearer token used for this stream, empty for password/basic or anonymous streams
 	subscriber   subscriber
 	cancel       func()
 	subscribedAt time.Time     // When it subscribed; what went out before, it missed
@@ -76,12 +77,45 @@ func (t *topic) Subscribe(s subscriber, u *user.User, cancel func()) (subscriber
 	}
 	t.subscribers[subscriberID] = &topicSubscriber{
 		user:         u, // May be nil
+		token:        subscriberToken(u),
 		subscriber:   s,
 		cancel:       cancel,
 		subscribedAt: time.Now(),
 	}
 	t.lastAccess = time.Now()
 	return subscriberID
+}
+
+// subscriberToken returns the credential that authenticated a stream. User.Token is populated by
+// token authentication (including a password used as a bearer token); password/basic logins leave
+// it empty.
+func subscriberToken(u *user.User) string {
+	if u == nil {
+		return ""
+	}
+	return u.Token
+}
+
+// TokenCredential identifies one live stream's device credential and account.
+type TokenCredential struct {
+	UserID string
+	Token  string
+}
+
+// TokenCredentials returns one credential for every token-authenticated subscriber on this topic.
+// Duplicates are possible when one HTTP connection subscribes to several topics; the server-side
+// reaper de-duplicates before querying the database.
+func (t *topic) TokenCredentials() []TokenCredential {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	credentials := make([]TokenCredential, 0, len(t.subscribers))
+	for _, s := range t.subscribers {
+		if s.token == "" {
+			continue
+		}
+		credentials = append(credentials, TokenCredential{UserID: s.userID(), Token: s.token})
+	}
+	return credentials
 }
 
 // DeliveredAt returns when the message went out to this topic's subscribers, if it did recently
@@ -242,6 +276,21 @@ func (t *topic) CancelSubscriberUser(userID string) {
 	})
 }
 
+// CancelSubscriberToken kills only streams authenticated with the exact raw token. This lets a
+// device token be revoked without closing the same account's other device subscriptions. An empty
+// token matches nobody.
+func (t *topic) CancelSubscriberToken(token string) {
+	if token == "" {
+		return
+	}
+	subscribers := t.subscribersMatching(func(s *topicSubscriber) bool {
+		return s.token == token
+	})
+	for _, s := range subscribers {
+		t.cancelTokenSubscriber(s)
+	}
+}
+
 // CancelSubscribersWhere kills the subscribers for whose user (as of subscribing, nil if anonymous)
 // cancel returns true. cancel runs without the topic lock held, so it may authorize the user.
 func (t *topic) CancelSubscribersWhere(cancel func(u *user.User) bool) {
@@ -277,10 +326,31 @@ func (t *topic) cancelUserSubscriber(s *topicSubscriber) {
 		Tag(tagSubscribe).
 		With(t).
 		Fields(log.Context{
-			"user_id": s.userID(),
+			"user_id":      s.userID(),
+			"token_prefix": tokenPrefixForLog(s.token),
 		}).
 		Debug("Canceling subscriber with user ID %s", s.userID())
 	s.cancel()
+}
+
+func (t *topic) cancelTokenSubscriber(s *topicSubscriber) {
+	log.
+		Tag(tagSubscribe).
+		With(t).
+		Fields(log.Context{
+			"user_id":      s.userID(),
+			"token_prefix": tokenPrefixForLog(s.token),
+			"revocation":   "token",
+		}).
+		Info("Canceling subscriber because its device token was revoked or expired")
+	s.cancel()
+}
+
+func tokenPrefixForLog(token string) string {
+	if len(token) <= 12 {
+		return token
+	}
+	return token[:12] + "…"
 }
 
 func (t *topic) Context() log.Context {

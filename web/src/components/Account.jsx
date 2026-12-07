@@ -1050,6 +1050,7 @@ const Tokens = () => {
   const [dialogKey, setDialogKey] = useState(0);
   const [dialogOpen, setDialogOpen] = useState(false);
   const tokens = account?.tokens || [];
+  const revocations = account?.token_revocations || [];
 
   const handleCreateClick = () => {
     setDialogKey((prev) => prev + 1);
@@ -1075,12 +1076,71 @@ const Tokens = () => {
           />
         </Paragraph>
         <div style={{ width: "100%", overflowX: "auto" }}>{tokens?.length > 0 && <TokensTable tokens={tokens} />}</div>
+        {revocations.length > 0 && <RevokedTokensTable revocations={revocations} />}
       </CardContent>
       <CardActions>
         <Button onClick={handleCreateClick}>{t("account_tokens_table_create_token_button")}</Button>
       </CardActions>
       <TokenDialog key={`tokenDialogCreate${dialogKey}`} open={dialogOpen} onClose={handleDialogClose} />
     </Card>
+  );
+};
+
+const RevokedTokensTable = (props) => {
+  const { t } = useTranslation();
+  const { dateFormat, timeFormat } = usePrefCache();
+  const revocations = [...(props.revocations || [])].sort((a, b) => (b.revoked_at || 0) - (a.revoked_at || 0));
+
+  return (
+    <Box sx={{ mt: 3 }}>
+      <Typography variant="h6" sx={{ marginBottom: 1 }}>
+        {t("account_tokens_revocations_title")}
+      </Typography>
+      <Paragraph>{t("account_tokens_revocations_description")}</Paragraph>
+      <div style={{ width: "100%", overflowX: "auto" }}>
+        <Table size="small" aria-label={t("account_tokens_revocations_title")}>
+          <TableHead>
+            <TableRow>
+              <TableCell sx={{ paddingLeft: 0 }}>{t("account_tokens_table_token_header")}</TableCell>
+              <TableCell>{t("account_tokens_table_label_header")}</TableCell>
+              <TableCell>{t("account_tokens_revoked_at_header")}</TableCell>
+              <TableCell>{t("account_tokens_table_last_access_header")}</TableCell>
+              <TableCell>{t("account_tokens_reason_header")}</TableCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
+            {revocations.map((revocation) => {
+              const hasLastAccess = Number.isFinite(revocation.last_access) && revocation.last_access > 0;
+              return (
+                <TableRow
+                  key={`${revocation.token_prefix}-${revocation.revoked_at}`}
+                  sx={{ "&:last-child td, &:last-child th": { border: 0 } }}
+                >
+                  <TableCell component="th" scope="row" sx={{ paddingLeft: 0, whiteSpace: "nowrap" }}>
+                    <span style={{ fontFamily: "Monospace", fontSize: "0.9rem" }}>{revocation.token_prefix}</span>
+                  </TableCell>
+                  <TableCell>{revocation.label || "-"}</TableCell>
+                  <TableCell sx={{ whiteSpace: "nowrap" }}>
+                    {revocation.revoked_at ? formatDateTime(revocation.revoked_at, dateFormat, timeFormat) : "-"}
+                  </TableCell>
+                  <TableCell sx={{ whiteSpace: "nowrap" }}>
+                    {hasLastAccess ? (
+                      <span>
+                        {formatDateTime(revocation.last_access, dateFormat, timeFormat)}
+                        {revocation.last_origin ? ` (${revocation.last_origin})` : ""}
+                      </span>
+                    ) : (
+                      <em>-</em>
+                    )}
+                  </TableCell>
+                  <TableCell>{revocation.reason || t("account_tokens_reason_default")}</TableCell>
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </Table>
+      </div>
+    </Box>
   );
 };
 

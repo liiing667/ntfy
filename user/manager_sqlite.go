@@ -188,6 +188,22 @@ const (
 			LIMIT ?
 		)
 	`
+	sqliteInsertTokenRevocationQuery = `
+		INSERT INTO user_token_revocation (
+			token_hash, token_prefix, user_id, label, reason,
+			revoked_by_user_id, revoked_by_token_hash, expires,
+			last_access, last_origin, revoked_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`
+	sqliteSelectTokenRevocationsQuery = `
+		SELECT token_hash, token_prefix, user_id, label, reason,
+		       revoked_by_user_id, revoked_by_token_hash, expires,
+		       last_access, last_origin, revoked_at
+		FROM user_token_revocation
+		WHERE user_id = ?
+		ORDER BY revoked_at DESC, token_prefix ASC
+		LIMIT 100
+	`
 
 	// Tier queries
 	sqliteInsertTierQuery = `
@@ -301,6 +317,8 @@ var sqliteQueries = queries{
 	deleteAllToken:                 sqliteDeleteAllTokenQuery,
 	deleteExpiredTokens:            sqliteDeleteExpiredTokensQuery,
 	deleteExcessTokens:             sqliteDeleteExcessTokensQuery,
+	insertTokenRevocation:          sqliteInsertTokenRevocationQuery,
+	selectTokenRevocations:         sqliteSelectTokenRevocationsQuery,
 	insertTier:                     sqliteInsertTierQuery,
 	selectTiers:                    sqliteSelectTiersQuery,
 	selectTierByCode:               sqliteSelectTierByCodeQuery,

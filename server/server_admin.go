@@ -387,10 +387,32 @@ func (s *Server) handleUsersTokensDelete(w http.ResponseWriter, r *http.Request,
 		return errHTTPForbiddenAdminSocketOnly // Admin users' tokens can only be managed over the admin socket
 	}
 	adminLog(v, r).Info("Removing token for user %s", req.Username)
-	if err := s.userManager.RemoveToken(u.ID, req.Token); err != nil {
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = strings.TrimSpace(r.Header.Get("X-Revocation-Reason"))
+	}
+	var actorID, actorToken string
+	if actor := v.User(); actor != nil {
+		actorID = actor.ID
+		actorToken = actor.Token
+	}
+	revocation, err := s.userManager.RevokeToken(u.ID, req.Token, user.TokenRevocationInput{
+		Reason:          reason,
+		RevokedByUserID: actorID,
+		RevokedByToken:  actorToken,
+	})
+	if err != nil {
 		return mapUserErrorToHTTP(err)
 	}
-	return s.writeJSON(w, newSuccessResponse())
+	s.cancelTokenSubscribers(req.Token)
+	adminLog(v, r).
+		Field("token_prefix", tokenPrefixForLog(req.Token)).
+		Field("reason", revocation.Reason).
+		Info("Revoked token for user %s", req.Username)
+	return s.writeJSON(w, &apiAccountTokenRevokeResponse{
+		Success:    true,
+		Revocation: newAPIAccountTokenRevocationResponse(revocation),
+	})
 }
 
 func (s *Server) handleUsersPasswordReset(w http.ResponseWriter, r *http.Request, v *visitor) error {

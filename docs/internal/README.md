@@ -48,6 +48,7 @@ flowchart LR
 | [protocol-and-data-model.md](protocol-and-data-model.md) | Wire format, events, publish and subscribe APIs, database schemas with example rows |
 | [rate-limiting.md](rate-limiting.md) | Visitors, limits, token buckets, daily counters, tiers |
 | [access-control-and-abuse.md](access-control-and-abuse.md) | Users, roles, tokens, ACLs, the access cache, the ban feed |
+| [device-access-lifecycle.md](device-access-lifecycle.md) | Device token revocation, live subscription cancellation, usage convergence, restart safety |
 | [integrations.md](integrations.md) | Firebase, APNs, Web Push, Matrix and UnifiedPush, email, Twilio, Stripe, attachments, templates |
 | [cluster.md](cluster.md) | Multi-node mode: registry, leader, mesh fan-out, message tail, shared limits, drain |
 | [web-app.md](web-app.md) | The React web app and PWA, service worker, local database; cross-client feature matrix |

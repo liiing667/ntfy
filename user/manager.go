@@ -59,6 +59,7 @@ type Manager struct {
 	tokenQueue  map[string]*TokenUpdate // "Queue" to asynchronously write token access stats to the database (Token ID -> TokenUpdate)
 	accessCache *accessCache            // In-memory snapshot of user_access; reloaded by accessWritten after every ACL mutation
 	quit        chan struct{}           // Closed by Close() to signal background goroutines to stop
+	queueWg     sync.WaitGroup          // Tracks the token-update writer so Close can drain it
 	mu          sync.Mutex
 }
 
@@ -93,6 +94,7 @@ func newManager(d *db.DB, queries queries, config *Config) (*Manager, error) {
 			return nil, err
 		}
 	}
+	manager.queueWg.Add(1)
 	go manager.asyncQueueWriteLoop(manager.config.QueueWriterInterval)
 	go manager.asyncExpiredMagicLinkReapLoop(manager.config.ExpiredMagicLinkReapInterval)
 	return manager, nil
@@ -421,6 +423,7 @@ func (a *Manager) checkReservationsLimitTx(tx *sql.Tx, username string, reservat
 }
 
 func (a *Manager) asyncQueueWriteLoop(interval time.Duration) {
+	defer a.queueWg.Done()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -1110,18 +1113,137 @@ func (a *Manager) ChangeToken(userID, token string, label *string, expires *time
 	return t, nil
 }
 
-// RemoveToken deletes the token defined in User.Token
+// RemoveToken deletes a token and records a durable revocation basis. It is the CLI-compatible
+// entry point; HTTP handlers that know the actor/reason should use RevokeToken.
 func (a *Manager) RemoveToken(userID, token string) error {
-	if err := a.canChangeToken(userID, token); err != nil {
-		return err
-	}
+	_, err := a.RevokeToken(userID, token, TokenRevocationInput{Reason: "token removed"})
+	return err
+}
+
+// RevokeToken deletes a device/API token and atomically writes a revocation tombstone. The
+// returned record is the verifiable basis shown by the token management API. Deleting the row is
+// the revocation: AuthenticateToken's SQL inner join can no longer find it, while the tombstone
+// keeps the reason and provenance without retaining the usable raw credential.
+func (a *Manager) RevokeToken(userID, token string, input TokenRevocationInput) (*TokenRevocation, error) {
 	if token == "" {
-		return errNoTokenProvided
+		return nil, errNoTokenProvided
 	}
-	if _, err := a.db.Exec(a.queries.deleteToken, userID, token); err != nil {
-		return err
+	if err := a.canChangeToken(userID, token); err != nil {
+		return nil, err
 	}
-	return nil
+	reason := strings.TrimSpace(input.Reason)
+	if reason == "" {
+		reason = "manually revoked"
+	}
+	if len([]rune(reason)) > 200 {
+		reason = string([]rune(reason)[:200])
+	}
+	now := time.Now()
+	// A successful authentication may still be waiting in the coalesced writer queue. Use that
+	// newest observation, so the revocation basis records the real last access rather than a stale
+	// already-committed row. After the delete, the queued UPDATE is a safe no-op.
+	a.mu.Lock()
+	pending := a.tokenQueue[token]
+	a.mu.Unlock()
+	return db.QueryTx(a.db, func(tx *sql.Tx) (*TokenRevocation, error) {
+		rows, err := tx.Query(a.queries.selectToken, userID, token)
+		if err != nil {
+			return nil, err
+		}
+		t, err := a.readToken(rows)
+		if err != nil {
+			return nil, err
+		}
+		prefix := token
+		if len(prefix) > 12 {
+			prefix = prefix[:12]
+		}
+		revocation := &TokenRevocation{
+			TokenHash:       hashToken(token),
+			TokenPrefix:     prefix,
+			UserID:          userID,
+			Label:           t.Label,
+			Reason:          reason,
+			RevokedByUserID: input.RevokedByUserID,
+			Expires:         t.Expires,
+			LastAccess:      t.LastAccess,
+			LastOrigin:      t.LastOrigin,
+			RevokedAt:       now,
+		}
+		if pending != nil && !pending.LastAccess.Before(revocation.LastAccess) {
+			revocation.LastAccess = pending.LastAccess
+			revocation.LastOrigin = pending.LastOrigin
+		}
+		if input.RevokedByToken != "" {
+			revocation.RevokedByTokenHash = hashToken(input.RevokedByToken)
+		}
+		if _, err := tx.Exec(
+			a.queries.insertTokenRevocation,
+			revocation.TokenHash,
+			revocation.TokenPrefix,
+			revocation.UserID,
+			revocation.Label,
+			revocation.Reason,
+			revocation.RevokedByUserID,
+			revocation.RevokedByTokenHash,
+			revocation.Expires.Unix(),
+			revocation.LastAccess.Unix(),
+			revocation.LastOrigin.String(),
+			revocation.RevokedAt.Unix(),
+		); err != nil {
+			return nil, err
+		}
+		res, err := tx.Exec(a.queries.deleteToken, userID, token)
+		if err != nil {
+			return nil, err
+		}
+		if affected, err := res.RowsAffected(); err == nil && affected == 0 {
+			return nil, ErrTokenNotFound
+		}
+		return revocation, nil
+	})
+}
+
+// TokenRevocations returns the most recent revocation records for a user, newest first.
+func (a *Manager) TokenRevocations(userID string) ([]*TokenRevocation, error) {
+	// Primary read: the management list must show a revocation immediately after the delete that
+	// created it, even when a PostgreSQL read replica is configured.
+	rows, err := a.db.Query(a.queries.selectTokenRevocations, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	revocations := make([]*TokenRevocation, 0)
+	for rows.Next() {
+		var r TokenRevocation
+		var lastOrigin string
+		var expires, lastAccess, revokedAt int64
+		if err := rows.Scan(
+			&r.TokenHash,
+			&r.TokenPrefix,
+			&r.UserID,
+			&r.Label,
+			&r.Reason,
+			&r.RevokedByUserID,
+			&r.RevokedByTokenHash,
+			&expires,
+			&lastAccess,
+			&lastOrigin,
+			&revokedAt,
+		); err != nil {
+			return nil, err
+		}
+		r.Expires = time.Unix(expires, 0)
+		r.LastAccess = time.Unix(lastAccess, 0)
+		r.RevokedAt = time.Unix(revokedAt, 0)
+		if origin, err := netip.ParseAddr(lastOrigin); err == nil {
+			r.LastOrigin = origin
+		} else {
+			r.LastOrigin = netip.IPv4Unspecified()
+		}
+		revocations = append(revocations, &r)
+	}
+	return revocations, rows.Err()
 }
 
 // canChangeToken checks if the token can be changed. If the token is provisioned, it cannot be changed.
@@ -1212,7 +1334,7 @@ func (a *Manager) writeTokenUpdateQueue() error {
 	a.tokenQueue = make(map[string]*TokenUpdate)
 	a.mu.Unlock()
 
-	return db.ExecTx(a.db, func(tx *sql.Tx) error {
+	err := db.ExecTx(a.db, func(tx *sql.Tx) error {
 		log.Tag(tag).Debug("Writing token update queue for %d token(s)", len(tokenQueue))
 		for tokenID, update := range tokenQueue {
 			log.Tag(tag).Trace("Updating token %s with last access time %v", tokenID, update.LastAccess.Unix())
@@ -1222,6 +1344,23 @@ func (a *Manager) writeTokenUpdateQueue() error {
 		}
 		return nil
 	})
+	if err != nil {
+		// The batch was removed from the active map before writing, but a failed transaction must
+		// not discard it. Merge the snapshot back, keeping the newest observation for each token.
+		// Any update that arrived while the write was in flight is newer than the snapshot, so on
+		// equal timestamps the in-memory update wins; otherwise the later timestamp wins.
+		a.mu.Lock()
+		for tokenID, failedUpdate := range tokenQueue {
+			current, ok := a.tokenQueue[tokenID]
+			if !ok || failedUpdate.LastAccess.After(current.LastAccess) {
+				a.tokenQueue[tokenID] = failedUpdate
+			}
+		}
+		a.mu.Unlock()
+		log.Tag(tag).Err(err).Warn("Token access batch failed; %d update(s) retained for retry", len(tokenQueue))
+		return err
+	}
+	return nil
 }
 
 func (a *Manager) updateTokenLastAccessTx(tx *sql.Tx, token string, lastAccess int64, lastOrigin string) error {
@@ -1923,6 +2062,13 @@ func (a *Manager) Close() error {
 		if a.accessCache != nil {
 			a.accessCache.Close()
 		}
+	}
+	a.queueWg.Wait()
+	// Drain coalesced access observations during graceful shutdown. If this final write fails,
+	// writeTokenUpdateQueue keeps the batch in memory for a live retry; closing the database is
+	// still the caller's shutdown boundary.
+	if err := a.writeTokenUpdateQueue(); err != nil {
+		log.Tag(tag).Err(err).Warn("Final token access batch could not be written")
 	}
 	return a.db.Close()
 }

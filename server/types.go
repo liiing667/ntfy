@@ -215,6 +215,7 @@ type apiUsersTokensAddRequest struct {
 type apiUsersTokensDeleteRequest struct {
 	Username string `json:"username"`
 	Token    string `json:"token"`
+	Reason   string `json:"reason"`
 }
 
 type apiUserTokenResponse struct {
@@ -294,6 +295,24 @@ type apiAccountTokenResponse struct {
 	LastOrigin  string `json:"last_origin,omitempty"`
 	Expires     int64  `json:"expires,omitempty"`     // Unix timestamp
 	Provisioned bool   `json:"provisioned,omitempty"` // True if this token was provisioned by the server config
+}
+
+// apiAccountTokenRevocationResponse is the safe, checkable revocation basis returned with the
+// account token list. It intentionally contains only a token prefix, not the raw credential or
+// its hash.
+type apiAccountTokenRevocationResponse struct {
+	TokenPrefix string `json:"token_prefix"`
+	Label       string `json:"label,omitempty"`
+	Reason      string `json:"reason"`
+	RevokedAt   int64  `json:"revoked_at"` // Unix timestamp
+	Expires     int64  `json:"expires,omitempty"`
+	LastAccess  int64  `json:"last_access,omitempty"`
+	LastOrigin  string `json:"last_origin,omitempty"`
+}
+
+type apiAccountTokenRevokeResponse struct {
+	Success    bool                               `json:"success"`
+	Revocation *apiAccountTokenRevocationResponse `json:"revocation"`
 }
 
 // apiAccountLoginResponse is the body of POST /v1/account/login: it authenticates a
@@ -395,23 +414,24 @@ type apiAccountBilling struct {
 }
 
 type apiAccountResponse struct {
-	Username      string                     `json:"username"`
-	Role          string                     `json:"role,omitempty"`
-	SyncTopic     string                     `json:"sync_topic,omitempty"`
-	Provisioned   bool                       `json:"provisioned,omitempty"`
-	Language      string                     `json:"language,omitempty"`
-	DateFormat    string                     `json:"date_format,omitempty"`
-	TimeFormat    string                     `json:"time_format,omitempty"`
-	Notification  *user.NotificationPrefs    `json:"notification,omitempty"`
-	Subscriptions []*user.Subscription       `json:"subscriptions,omitempty"`
-	Reservations  []*apiAccountReservation   `json:"reservations,omitempty"`
-	Tokens        []*apiAccountTokenResponse `json:"tokens,omitempty"`
-	PhoneNumbers  []string                   `json:"phone_numbers,omitempty"`
-	Emails        []*apiAccountEmailInfo     `json:"emails,omitempty"`
-	Tier          *apiAccountTier            `json:"tier,omitempty"`
-	Limits        *apiAccountLimits          `json:"limits,omitempty"`
-	Stats         *apiAccountStats           `json:"stats,omitempty"`
-	Billing       *apiAccountBilling         `json:"billing,omitempty"`
+	Username         string                               `json:"username"`
+	Role             string                               `json:"role,omitempty"`
+	SyncTopic        string                               `json:"sync_topic,omitempty"`
+	Provisioned      bool                                 `json:"provisioned,omitempty"`
+	Language         string                               `json:"language,omitempty"`
+	DateFormat       string                               `json:"date_format,omitempty"`
+	TimeFormat       string                               `json:"time_format,omitempty"`
+	Notification     *user.NotificationPrefs              `json:"notification,omitempty"`
+	Subscriptions    []*user.Subscription                 `json:"subscriptions,omitempty"`
+	Reservations     []*apiAccountReservation             `json:"reservations,omitempty"`
+	Tokens           []*apiAccountTokenResponse           `json:"tokens,omitempty"`
+	TokenRevocations []*apiAccountTokenRevocationResponse `json:"token_revocations,omitempty"`
+	PhoneNumbers     []string                             `json:"phone_numbers,omitempty"`
+	Emails           []*apiAccountEmailInfo               `json:"emails,omitempty"`
+	Tier             *apiAccountTier                      `json:"tier,omitempty"`
+	Limits           *apiAccountLimits                    `json:"limits,omitempty"`
+	Stats            *apiAccountStats                     `json:"stats,omitempty"`
+	Billing          *apiAccountBilling                   `json:"billing,omitempty"`
 }
 
 type apiAccountReservationRequest struct {

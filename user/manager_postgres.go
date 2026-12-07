@@ -189,6 +189,22 @@ const (
 			LIMIT $3
 		)
 	`
+	postgresInsertTokenRevocationQuery = `
+		INSERT INTO user_token_revocation (
+			token_hash, token_prefix, user_id, label, reason,
+			revoked_by_user_id, revoked_by_token_hash, expires,
+			last_access, last_origin, revoked_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+	`
+	postgresSelectTokenRevocationsQuery = `
+		SELECT token_hash, token_prefix, user_id, label, reason,
+		       revoked_by_user_id, revoked_by_token_hash, expires,
+		       last_access, last_origin, revoked_at
+		FROM user_token_revocation
+		WHERE user_id = $1
+		ORDER BY revoked_at DESC, token_prefix ASC
+		LIMIT 100
+	`
 
 	// Tier queries
 	postgresInsertTierQuery = `
@@ -303,6 +319,8 @@ var postgresQueries = queries{
 	deleteAllToken:                 postgresDeleteAllTokenQuery,
 	deleteExpiredTokens:            postgresDeleteExpiredTokensQuery,
 	deleteExcessTokens:             postgresDeleteExcessTokensQuery,
+	insertTokenRevocation:          postgresInsertTokenRevocationQuery,
+	selectTokenRevocations:         postgresSelectTokenRevocationsQuery,
 	insertTier:                     postgresInsertTierQuery,
 	selectTiers:                    postgresSelectTiersQuery,
 	selectTierByCode:               postgresSelectTierByCodeQuery,

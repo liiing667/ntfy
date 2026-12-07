@@ -66,6 +66,20 @@ const (
 			provisioned BOOLEAN NOT NULL,
 			PRIMARY KEY (user_id, token)
 		);
+		CREATE TABLE IF NOT EXISTS user_token_revocation (
+			token_hash TEXT PRIMARY KEY,
+			token_prefix TEXT NOT NULL,
+			user_id TEXT NOT NULL,
+			label TEXT NOT NULL DEFAULT '',
+			reason TEXT NOT NULL DEFAULT '',
+			revoked_by_user_id TEXT NOT NULL DEFAULT '',
+			revoked_by_token_hash TEXT NOT NULL DEFAULT '',
+			expires BIGINT NOT NULL DEFAULT 0,
+			last_access BIGINT NOT NULL DEFAULT 0,
+			last_origin TEXT NOT NULL DEFAULT '',
+			revoked_at BIGINT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_user_token_revocation_user ON user_token_revocation (user_id, revoked_at);
 		CREATE TABLE IF NOT EXISTS user_phone (
 			user_id TEXT NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
 			phone_number TEXT NOT NULL,
@@ -162,6 +176,24 @@ const (
 
 	// 10 -> 11: The topic table
 	postgresMigrate10To11UpdateQueries = postgresCreateTopicTableQuery
+
+	// 11 -> 12: Durable token revocation basis
+	postgresMigrate11To12UpdateQueries = `
+		CREATE TABLE IF NOT EXISTS user_token_revocation (
+			token_hash TEXT PRIMARY KEY,
+			token_prefix TEXT NOT NULL,
+			user_id TEXT NOT NULL,
+			label TEXT NOT NULL DEFAULT '',
+			reason TEXT NOT NULL DEFAULT '',
+			revoked_by_user_id TEXT NOT NULL DEFAULT '',
+			revoked_by_token_hash TEXT NOT NULL DEFAULT '',
+			expires BIGINT NOT NULL DEFAULT 0,
+			last_access BIGINT NOT NULL DEFAULT 0,
+			last_origin TEXT NOT NULL DEFAULT '',
+			revoked_at BIGINT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_user_token_revocation_user ON user_token_revocation (user_id, revoked_at);
+	`
 )
 
 var (
@@ -175,5 +207,6 @@ var (
 		{From: 8, To: 9}:   schema.Nop, // 8 -> 9 repairs a SQLite-only foreign key defect; nothing to do on Postgres
 		{From: 9, To: 10}:  schema.Query(postgresMigrate9To10UpdateQueries),
 		{From: 10, To: 11}: schema.Query(postgresMigrate10To11UpdateQueries),
+		{From: 11, To: 12}: schema.Query(postgresMigrate11To12UpdateQueries),
 	}
 )

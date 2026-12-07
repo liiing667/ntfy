@@ -77,6 +77,20 @@ const (
 			FOREIGN KEY (user_id) REFERENCES user (id) ON DELETE CASCADE
 		);
 		CREATE UNIQUE INDEX idx_user_token ON user_token (token);
+		CREATE TABLE IF NOT EXISTS user_token_revocation (
+			token_hash TEXT PRIMARY KEY,
+			token_prefix TEXT NOT NULL,
+			user_id TEXT NOT NULL,
+			label TEXT NOT NULL DEFAULT '',
+			reason TEXT NOT NULL DEFAULT '',
+			revoked_by_user_id TEXT NOT NULL DEFAULT '',
+			revoked_by_token_hash TEXT NOT NULL DEFAULT '',
+			expires INT NOT NULL DEFAULT 0,
+			last_access INT NOT NULL DEFAULT 0,
+			last_origin TEXT NOT NULL DEFAULT '',
+			revoked_at INT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_user_token_revocation_user ON user_token_revocation (user_id, revoked_at);
 		CREATE TABLE IF NOT EXISTS user_phone (
 			user_id TEXT NOT NULL,
 			phone_number TEXT NOT NULL,
@@ -403,6 +417,25 @@ const (
 
 	// 10 -> 11: The topic table
 	sqliteMigrate10To11UpdateQueries = sqliteCreateTopicTableQuery
+
+	// 11 -> 12: Durable token revocation basis. The table stores only a hash/prefix of the old
+	// credential, so a delayed audit or queue replay cannot make the deleted token valid again.
+	sqliteMigrate11To12UpdateQueries = `
+		CREATE TABLE IF NOT EXISTS user_token_revocation (
+			token_hash TEXT PRIMARY KEY,
+			token_prefix TEXT NOT NULL,
+			user_id TEXT NOT NULL,
+			label TEXT NOT NULL DEFAULT '',
+			reason TEXT NOT NULL DEFAULT '',
+			revoked_by_user_id TEXT NOT NULL DEFAULT '',
+			revoked_by_token_hash TEXT NOT NULL DEFAULT '',
+			expires INT NOT NULL DEFAULT 0,
+			last_access INT NOT NULL DEFAULT 0,
+			last_origin TEXT NOT NULL DEFAULT '',
+			revoked_at INT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_user_token_revocation_user ON user_token_revocation (user_id, revoked_at);
+	`
 )
 
 var (
@@ -421,6 +454,7 @@ var (
 		{From: 8, To: 9}:   schema.Query(sqliteMigrate8To9UpdateQueries),
 		{From: 9, To: 10}:  schema.Query(sqliteMigrate9To10UpdateQueries),
 		{From: 10, To: 11}: schema.Query(sqliteMigrate10To11UpdateQueries),
+		{From: 11, To: 12}: schema.Query(sqliteMigrate11To12UpdateQueries),
 	}
 )
 
