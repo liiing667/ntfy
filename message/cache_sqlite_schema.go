@@ -51,6 +51,19 @@ const (
 			value INT
 		);
 		INSERT INTO stats (key, value) VALUES ('messages', 0);
+		CREATE TABLE IF NOT EXISTS publish_receipts (
+			publish_key TEXT PRIMARY KEY,
+			topic TEXT NOT NULL,
+			message_id TEXT NOT NULL,
+			state TEXT NOT NULL,
+			fingerprint TEXT NOT NULL DEFAULT '',
+			delivery_count INTEGER NOT NULL DEFAULT 0,
+			attempts INTEGER NOT NULL DEFAULT 1,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL,
+			last_error TEXT NOT NULL DEFAULT ''
+		);
+		CREATE INDEX IF NOT EXISTS idx_publish_receipt_topic ON publish_receipts (topic);
 	`
 )
 
@@ -174,6 +187,23 @@ const (
 	sqliteMigrate16To17CreateIndexQuery = `
 		CREATE INDEX IF NOT EXISTS idx_topic_published_time ON messages (topic, published, time);
 	`
+
+	// 17 -> 18: durable stable publish identities and reconciliation states
+	sqliteMigrate17To18CreatePublishReceiptsQuery = `
+		CREATE TABLE IF NOT EXISTS publish_receipts (
+			publish_key TEXT PRIMARY KEY,
+			topic TEXT NOT NULL,
+			message_id TEXT NOT NULL,
+			state TEXT NOT NULL,
+			fingerprint TEXT NOT NULL DEFAULT '',
+			delivery_count INTEGER NOT NULL DEFAULT 0,
+			attempts INTEGER NOT NULL DEFAULT 1,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL,
+			last_error TEXT NOT NULL DEFAULT ''
+		);
+		CREATE INDEX IF NOT EXISTS idx_publish_receipt_topic ON publish_receipts (topic);
+	`
 )
 
 var (
@@ -207,6 +237,7 @@ func sqliteMigrations(cacheDuration time.Duration) schema.Migrations {
 		{From: 14, To: 15}: schema.Nop, // Corresponds to Postgres migration
 		{From: 15, To: 16}: schema.Nop, // 15 -> 16 adds the Postgres claim column; SQLite is single-node
 		{From: 16, To: 17}: schema.Query(sqliteMigrate16To17CreateIndexQuery),
+		{From: 17, To: 18}: schema.Query(sqliteMigrate17To18CreatePublishReceiptsQuery),
 	}
 }
 

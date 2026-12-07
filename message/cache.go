@@ -91,6 +91,10 @@ type Cache struct {
 	// claimTimeout is how long this node's claim on a due message holds off the others; it is a
 	// field only so tests can shorten it
 	claimTimeout time.Duration
+	// addMessageFault, when non-nil, is invoked before a synchronous batch insert. Tests use it to
+	// reject exactly one persistence write and verify publish reconciliation. Production leaves it nil.
+	addMessageFault func([]*model.Message) error
+	faultMu         sync.Mutex
 }
 
 // Marker is a resolved since=<mid> marker (see ResolveMarker): its row id and publish time, and
@@ -146,6 +150,13 @@ func (c *Cache) AddMessages(ms []*model.Message) error {
 	return c.addMessages(ms)
 }
 
+// SetAddMessageFault installs a test-only persistence fault hook. Pass nil to restore normal writes.
+func (c *Cache) SetAddMessageFault(fault func([]*model.Message) error) {
+	c.faultMu.Lock()
+	defer c.faultMu.Unlock()
+	c.addMessageFault = fault
+}
+
 func (c *Cache) addMessages(ms []*model.Message) error {
 	c.maybeLock()
 	defer c.maybeUnlock()
@@ -154,6 +165,15 @@ func (c *Cache) addMessages(ms []*model.Message) error {
 	}
 	if len(ms) == 0 {
 		return nil
+	}
+	c.faultMu.Lock()
+	fault := c.addMessageFault
+	c.faultMu.Unlock()
+	if fault != nil {
+		if err := fault(ms); err != nil {
+			log.Tag(tagMessageCache).Err(err).Error("Injected message persistence failure for %d message(s)", len(ms))
+			return err
+		}
 	}
 	start := time.Now()
 	tx, err := c.db.Begin()

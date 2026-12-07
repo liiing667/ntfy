@@ -23,7 +23,7 @@ const (
 )
 
 const (
-	maxResponseBytes = 4096
+	maxErrorResponseBytes = 1 << 20
 )
 
 var (
@@ -56,6 +56,7 @@ type Message struct { // TODO combine with server.message
 	TopicURL       string
 	SubscriptionID string
 	Raw            string
+	PublishID      string `json:"publish_id,omitempty"`
 }
 
 // Attachment represents a message attachment
@@ -81,6 +82,14 @@ func New(config *Config) *Client {
 		config:        config,
 		subscriptions: make(map[string]*subscription),
 	}
+}
+
+// HTTPClient returns the configured HTTP client, or http.DefaultClient.
+func (c *Client) HTTPClient() *http.Client {
+	if c.config != nil && c.config.HTTPClient != nil {
+		return c.config.HTTPClient
+	}
+	return http.DefaultClient
 }
 
 // Publish sends a message to a specific topic, optionally using options.
@@ -112,19 +121,26 @@ func (c *Client) PublishReader(topic string, body io.Reader, options ...PublishO
 		}
 	}
 	log.Debug("%s Publishing message with headers %s", util.ShortTopicURL(topicURL), req.Header)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.HTTPClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
-	if err != nil {
-		return nil, err
-	}
 	if resp.StatusCode != http.StatusOK {
+		b, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorResponseBytes))
+		if err != nil {
+			return nil, err
+		}
 		return nil, errors.New(strings.TrimSpace(string(b)))
 	}
-	m, err := toMessage(string(b), topicURL, "")
+	// Decode the complete success receipt as one JSON value. A fixed 4 KiB read used to truncate
+	// responses whose legal body contained many quotes/backslashes because JSON escaping expands
+	// every escape character. json.RawMessage also preserves the original receipt for m.Raw.
+	var raw json.RawMessage
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return nil, err
+	}
+	m, err := toMessage(string(raw), topicURL, "")
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +168,7 @@ func (c *Client) Poll(topic string, options ...SubscribeOption) ([]*Message, err
 	log.Debug("%s Polling from topic", util.ShortTopicURL(topicURL))
 	options = append(options, WithPoll())
 	go func() {
-		err := performSubscribeRequest(ctx, msgChan, topicURL, "", options...)
+		err := performSubscribeRequest(ctx, msgChan, topicURL, "", c.HTTPClient(), options...)
 		close(msgChan)
 		errChan <- err
 	}()
@@ -196,7 +212,7 @@ func (c *Client) Subscribe(topic string, options ...SubscribeOption) (string, er
 		topicURL: topicURL,
 		cancel:   cancel,
 	}
-	go handleSubscribeConnLoop(ctx, c.Messages, topicURL, subscriptionID, options...)
+	go handleSubscribeConnLoop(ctx, c.Messages, topicURL, subscriptionID, c.HTTPClient(), options...)
 	return subscriptionID, nil
 }
 
@@ -225,11 +241,11 @@ func (c *Client) expandTopicURL(topic string) (string, error) {
 	return fmt.Sprintf("%s/%s", c.config.DefaultHost, topic), nil
 }
 
-func handleSubscribeConnLoop(ctx context.Context, msgChan chan *Message, topicURL, subcriptionID string, options ...SubscribeOption) {
+func handleSubscribeConnLoop(ctx context.Context, msgChan chan *Message, topicURL, subcriptionID string, httpClient *http.Client, options ...SubscribeOption) {
 	for {
 		// TODO The retry logic is crude and may lose messages. It should record the last message like the
 		//      Android client, use since=, and do incremental backoff too
-		if err := performSubscribeRequest(ctx, msgChan, topicURL, subcriptionID, options...); err != nil {
+		if err := performSubscribeRequest(ctx, msgChan, topicURL, subcriptionID, httpClient, options...); err != nil {
 			log.Warn("%s Connection failed: %s", util.ShortTopicURL(topicURL), err.Error())
 		}
 		select {
@@ -241,7 +257,7 @@ func handleSubscribeConnLoop(ctx context.Context, msgChan chan *Message, topicUR
 	}
 }
 
-func performSubscribeRequest(ctx context.Context, msgChan chan *Message, topicURL string, subscriptionID string, options ...SubscribeOption) error {
+func performSubscribeRequest(ctx context.Context, msgChan chan *Message, topicURL string, subscriptionID string, httpClient *http.Client, options ...SubscribeOption) error {
 	streamURL := fmt.Sprintf("%s/json", topicURL)
 	log.Debug("%s Listening to %s", util.ShortTopicURL(topicURL), streamURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
@@ -253,19 +269,20 @@ func performSubscribeRequest(ctx context.Context, msgChan chan *Message, topicUR
 			return err
 		}
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		b, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+		b, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorResponseBytes))
 		if err != nil {
 			return err
 		}
 		return errors.New(strings.TrimSpace(string(b)))
 	}
 	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 	for scanner.Scan() {
 		messageJSON := scanner.Text()
 		m, err := toMessage(messageJSON, topicURL, subscriptionID)

@@ -27,11 +27,12 @@ const (
 // topic represents a channel to which subscribers can subscribe, and publishers
 // can publish a message
 type topic struct {
-	ID          string
-	subscribers map[int]*topicSubscriber
-	lastAccess  time.Time
-	delivered   map[string]time.Time // When recent messages went out to the subscribers, by message ID
-	mu          sync.RWMutex
+	ID               string
+	subscribers      map[int]*topicSubscriber
+	lastAccess       time.Time
+	delivered        map[string]time.Time // When recent messages went out to the subscribers, by message ID
+	deliveryObserver func(m *model.Message, sentCount int)
+	mu               sync.RWMutex
 }
 
 type topicSubscriber struct {
@@ -55,11 +56,16 @@ type subscriber func(v *visitor, msg *model.Message) error
 
 // newTopic creates a new topic
 func newTopic(id string) *topic {
+	return newTopicWithDeliveryObserver(id, nil)
+}
+
+func newTopicWithDeliveryObserver(id string, deliveryObserver func(m *model.Message, sentCount int)) *topic {
 	return &topic{
-		ID:          id,
-		subscribers: make(map[int]*topicSubscriber),
-		lastAccess:  time.Now(),
-		delivered:   make(map[string]time.Time),
+		ID:               id,
+		subscribers:      make(map[int]*topicSubscriber),
+		lastAccess:       time.Now(),
+		delivered:        make(map[string]time.Time),
+		deliveryObserver: deliveryObserver,
 	}
 }
 
@@ -164,6 +170,14 @@ func (t *topic) deliver(v *visitor, messages []*model.Message) int {
 		t.delivered[m.ID] = now
 	}
 	sends := 0
+	deliveryCounts := make(map[string]int)
+	deliveryMessages := make(map[string]*model.Message)
+	for _, subscriberMessages := range pending {
+		for _, m := range subscriberMessages {
+			deliveryCounts[m.ID]++
+			deliveryMessages[m.ID] = m
+		}
+	}
 	// Send each subscriber its messages, chained after its earlier sends so they stay in order
 	for s, subscriberMessages := range pending {
 		sends += len(subscriberMessages)
@@ -187,6 +201,12 @@ func (t *topic) deliver(v *visitor, messages []*model.Message) int {
 				}
 			}
 		}(s.subscriber, subscriberMessages)
+	}
+	if t.deliveryObserver != nil {
+		for id, count := range deliveryCounts {
+			m := deliveryMessages[id]
+			go t.deliveryObserver(m, count)
+		}
 	}
 	return sends
 }

@@ -35,6 +35,7 @@ var flagsPublish = append(
 	&cli.StringFlag{Name: "template", Aliases: []string{"tpl"}, EnvVars: []string{"NTFY_TEMPLATE"}, Usage: "use templates to transform JSON message body"},
 	&cli.StringFlag{Name: "filename", Aliases: []string{"name", "n"}, EnvVars: []string{"NTFY_FILENAME"}, Usage: "filename for the attachment"},
 	&cli.StringFlag{Name: "sequence-id", Aliases: []string{"sequence_id", "sid", "S"}, EnvVars: []string{"NTFY_SEQUENCE_ID"}, Usage: "sequence ID for updating notifications"},
+	&cli.StringFlag{Name: "publish-id", Aliases: []string{"publish_id", "publish-identity"}, EnvVars: []string{"NTFY_PUBLISH_ID"}, Usage: "stable publish identity used to reconcile receipts and safely retry an uncertain publish"},
 	&cli.StringFlag{Name: "file", Aliases: []string{"f"}, EnvVars: []string{"NTFY_FILE"}, Usage: "file to upload as an attachment"},
 	&cli.StringFlag{Name: "email", Aliases: []string{"mail", "e"}, EnvVars: []string{"NTFY_EMAIL"}, Usage: "also send to e-mail address"},
 	&cli.StringFlag{Name: "user", Aliases: []string{"u"}, EnvVars: []string{"NTFY_USER"}, Usage: "username[:password] used to auth against the server"},
@@ -104,6 +105,7 @@ func execPublish(c *cli.Context) error {
 	template := c.String("template")
 	filename := c.String("filename")
 	sequenceID := c.String("sequence-id")
+	publishID := c.String("publish-id")
 	file := c.String("file")
 	email := c.String("email")
 	user := c.String("user")
@@ -159,6 +161,9 @@ func execPublish(c *cli.Context) error {
 	}
 	if sequenceID != "" {
 		options = append(options, client.WithSequenceID(sequenceID))
+	}
+	if publishID != "" {
+		options = append(options, client.WithPublishID(publishID))
 	}
 	if email != "" {
 		options = append(options, client.WithEmail(email))

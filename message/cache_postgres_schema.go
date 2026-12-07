@@ -48,6 +48,19 @@ const (
 			value BIGINT
 		);
 		INSERT INTO message_stats (key, value) VALUES ('messages', 0);
+		CREATE TABLE IF NOT EXISTS publish_receipts (
+			publish_key TEXT PRIMARY KEY,
+			topic TEXT NOT NULL,
+			message_id TEXT NOT NULL,
+			state TEXT NOT NULL,
+			fingerprint TEXT NOT NULL DEFAULT '',
+			delivery_count BIGINT NOT NULL DEFAULT 0,
+			attempts BIGINT NOT NULL DEFAULT 1,
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL,
+			last_error TEXT NOT NULL DEFAULT ''
+		);
+		CREATE INDEX IF NOT EXISTS idx_publish_receipt_topic ON publish_receipts (topic);
 	`
 )
 
@@ -67,6 +80,23 @@ const (
 	postgresMigrate16To17CreateIndexQuery = `
 		CREATE INDEX IF NOT EXISTS idx_message_topic_published_id ON message (topic, published, id);
 	`
+
+	// 17 -> 18: durable stable publish identities and reconciliation states
+	postgresMigrate17To18CreatePublishReceiptsQuery = `
+		CREATE TABLE IF NOT EXISTS publish_receipts (
+			publish_key TEXT PRIMARY KEY,
+			topic TEXT NOT NULL,
+			message_id TEXT NOT NULL,
+			state TEXT NOT NULL,
+			fingerprint TEXT NOT NULL DEFAULT '',
+			delivery_count BIGINT NOT NULL DEFAULT 0,
+			attempts BIGINT NOT NULL DEFAULT 1,
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL,
+			last_error TEXT NOT NULL DEFAULT ''
+		);
+		CREATE INDEX IF NOT EXISTS idx_publish_receipt_topic ON publish_receipts (topic);
+	`
 )
 
 var (
@@ -78,5 +108,6 @@ var (
 		{From: 14, To: 15}: schema.Query(postgresMigrate14To15CreateIndexQuery),
 		{From: 15, To: 16}: schema.Query(postgresMigrate15To16AddClaimedAtQuery),
 		{From: 16, To: 17}: schema.Query(postgresMigrate16To17CreateIndexQuery),
+		{From: 17, To: 18}: schema.Query(postgresMigrate17To18CreatePublishReceiptsQuery),
 	}
 )

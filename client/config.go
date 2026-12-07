@@ -1,9 +1,11 @@
 package client
 
 import (
+	"net/http"
+	"os"
+
 	"gopkg.in/yaml.v2"
 	"heckel.io/ntfy/v2/log"
-	"os"
 )
 
 const (
@@ -22,6 +24,9 @@ type Config struct {
 	DefaultToken    string      `yaml:"default-token"`
 	DefaultCommand  string      `yaml:"default-command"`
 	Subscribe       []Subscribe `yaml:"subscribe"`
+	// HTTPClient overrides the default HTTP client used by Publish, Poll and Subscribe. It is
+	// primarily useful for in-process integration tests; production callers normally leave it nil.
+	HTTPClient *http.Client `yaml:"-"`
 }
 
 // Subscribe is the struct for a Subscription within Config

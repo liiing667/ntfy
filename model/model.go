@@ -32,6 +32,7 @@ var (
 type Message struct {
 	ID          string      `json:"id"`                    // Random message ID
 	SequenceID  string      `json:"sequence_id,omitempty"` // Message sequence ID for updating message contents (omitted if same as ID)
+	PublishID   string      `json:"publish_id,omitempty"`  // Stable client-supplied publication identity used for receipt reconciliation
 	Time        int64       `json:"time"`                  // Unix time in seconds
 	Expires     int64       `json:"expires,omitempty"`     // Unix time in seconds (not required for open/keepalive)
 	Event       string      `json:"event"`                 // One of the above

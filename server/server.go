@@ -311,6 +311,9 @@ func New(conf *Config) (*Server, error) {
 		streams:         newStreamRegistry(),
 	}
 	s.priceCache = util.NewLookupCache(s.fetchStripePrices, conf.StripePriceCacheDuration)
+	for _, t := range s.topics {
+		t.deliveryObserver = s.observeTopicDelivery
+	}
 	var userManager *user.Manager
 	var userDB *db.DB // The shared pool on Postgres, the auth-file on SQLite; also holds the usage table
 	if conf.AuthFile != "" || pool != nil {
@@ -907,6 +910,8 @@ func (s *Server) handleInternal(w http.ResponseWriter, r *http.Request, v *visit
 		return s.limitRequestsWithTopic(s.authorizeTopicWrite(s.handlePublish))(w, r, v)
 	} else if r.Method == http.MethodGet && jsonPathRegex.MatchString(r.URL.Path) {
 		return s.limitRequests(s.authorizeTopicRead(s.handleSubscribeJSON))(w, r, v)
+	} else if r.Method == http.MethodGet && publishReceiptPathRegex.MatchString(r.URL.Path) {
+		return s.limitRequests(s.authorizeTopicRead(s.handlePublishReceipt))(w, r, v)
 	} else if r.Method == http.MethodGet && ssePathRegex.MatchString(r.URL.Path) {
 		return s.limitRequests(s.authorizeTopicRead(s.handleSubscribeSSE))(w, r, v)
 	} else if r.Method == http.MethodGet && rawPathRegex.MatchString(r.URL.Path) {
@@ -1120,6 +1125,10 @@ func (s *Server) handlePublishInternal(w http.ResponseWriter, r *http.Request, v
 	if err != nil {
 		return nil, err
 	}
+	publishKey, keyErr := publishKeyFromRequest(r)
+	if keyErr != nil {
+		return nil, keyErr
+	}
 	m := model.NewDefaultMessage(t.ID, "")
 	cache, firebase, email, call, template, unifiedpush, priorityStr, e := s.parsePublishParams(r, m)
 	if e != nil {
@@ -1169,6 +1178,46 @@ func (s *Server) handlePublishInternal(w http.ResponseWriter, r *http.Request, v
 	if cache {
 		m.Expires = time.Unix(m.Time, 0).Add(v.Limits().MessageExpiryDuration).Unix()
 	}
+	willDelay := m.Time > time.Now().Unix()
+	var publishReceipt *message.PublishReceipt
+	keyedReliable := publishKey != "" && cache && !willDelay
+	receiptMessageExists := false
+	if publishKey != "" && !willDelay {
+		existing, err := s.messageCache.GetPublishReceipt(publishKey)
+		if err != nil {
+			return nil, err
+		}
+		if existing != nil {
+			if existing.Topic != t.ID {
+				return nil, errHTTPConflictPublishKeyMismatch.With(t)
+			}
+			publishReceipt = existing
+			old, err := s.messageCache.Message(existing.MessageID)
+			if err == nil {
+				if existing.State == message.PublishReceiptDelivered || existing.State == message.PublishReceiptPersisted {
+					old.PublishID = publishKey
+					w.Header().Set(headerPublishID, publishKey)
+					w.Header().Set(headerPublishReplay, "true")
+					return old, nil
+				}
+				// The receipt update did not reach persisted/delivered, but the message row did.
+				// Resume delivery with the same row instead of inserting a duplicate mid.
+				receiptMessageExists = true
+				publishReceipt.State = message.PublishReceiptPersisted
+			} else if !errors.Is(err, model.ErrMessageNotFound) {
+				return nil, err
+			}
+			// A failed or interrupted first attempt reuses its message identity, so the retry is
+			// the same publication rather than a second logical message.
+			if m.SequenceID == m.ID {
+				m.SequenceID = existing.MessageID
+			}
+			m.ID = existing.MessageID
+			m.PublishID = publishKey
+		} else {
+			m.PublishID = publishKey
+		}
+	}
 	if err := s.handlePublishBody(r, v, m, body, template, unifiedpush, priorityStr); err != nil {
 		return nil, err
 	}
@@ -1177,6 +1226,13 @@ func (s *Server) handlePublishInternal(w http.ResponseWriter, r *http.Request, v
 	}
 	m.SanitizeUTF8()
 	delayed := m.Time > time.Now().Unix()
+	fingerprint := ""
+	if publishKey != "" && !delayed {
+		fingerprint = publishFingerprint(m, body)
+		if publishReceipt != nil && publishReceipt.Fingerprint != "" && publishReceipt.Fingerprint != fingerprint {
+			return nil, errHTTPConflictPublishKeyMismatch.With(t)
+		}
+	}
 	ev := logvrm(v, r, m).
 		Tag(tagPublish).
 		With(t).
@@ -1192,6 +1248,58 @@ func (s *Server) handlePublishInternal(w http.ResponseWriter, r *http.Request, v
 	} else if ev.IsDebug() {
 		ev.Debug("Received message")
 	}
+	if keyedReliable {
+		// A stable-key publication commits its message row before fan-out. If persistence is
+		// rejected, no subscriber can observe a contradictory "published but not stored" result;
+		// the receipt records the failure and the same key can be retried.
+		if m.SequenceID != m.ID {
+			deletedIDs, err := s.messageCache.DeleteScheduledBySequenceID(t.ID, m.SequenceID)
+			if err != nil {
+				return nil, err
+			}
+			if s.attachment != nil && len(deletedIDs) > 0 {
+				if err := s.attachment.Remove(deletedIDs...); err != nil {
+					logvrm(v, r, m).Tag(tagPublish).Err(err).Warn("Error removing attachments for deleted scheduled messages")
+				}
+			}
+		}
+		now := time.Now().Unix()
+		if publishReceipt == nil {
+			publishReceipt = &message.PublishReceipt{
+				Key:         publishKey,
+				Topic:       t.ID,
+				MessageID:   m.ID,
+				State:       message.PublishReceiptReceived,
+				Fingerprint: fingerprint,
+				Attempts:    1,
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			}
+			if err := s.messageCache.InsertPublishReceipt(publishReceipt); err != nil {
+				return nil, err
+			}
+		} else {
+			publishReceipt.Attempts++
+			if !receiptMessageExists {
+				if err := s.messageCache.UpdatePublishReceiptProgress(publishKey, m.ID, message.PublishReceiptReceived, fingerprint, "", publishReceipt.Attempts); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if receiptMessageExists {
+			if err := s.messageCache.UpdatePublishReceiptProgress(publishKey, m.ID, message.PublishReceiptPersisted, fingerprint, "", publishReceipt.Attempts); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := s.messageCache.AddMessages([]*model.Message{m}); err != nil {
+				_ = s.messageCache.UpdatePublishReceiptProgress(publishKey, m.ID, message.PublishReceiptFailed, fingerprint, err.Error(), publishReceipt.Attempts)
+				return nil, errHTTPInternalError.Wrap("persistence write rejected for publish identity %s: %s", publishKey, err.Error())
+			}
+			if err := s.messageCache.UpdatePublishReceiptProgress(publishKey, m.ID, message.PublishReceiptPersisted, fingerprint, "", publishReceipt.Attempts); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if !delayed {
 		err := s.dispatch(v, t, m, dispatchOpts{
 			firebase: firebase,
@@ -1203,27 +1311,36 @@ func (s *Server) handlePublishInternal(w http.ResponseWriter, r *http.Request, v
 		if err != nil {
 			return nil, err
 		}
+		if keyedReliable {
+			if err := s.messageCache.UpdatePublishReceiptProgress(publishKey, m.ID, message.PublishReceiptDelivered, fingerprint, "", publishReceipt.Attempts); err != nil {
+				return nil, err
+			}
+		}
 	} else {
 		logvrm(v, r, m).Tag(tagPublish).Debug("Message delayed, will process later")
 	}
 	if cache {
-		// Delete any existing scheduled message with the same sequence ID. Without a client-provided
-		// sequence ID, it is the message's own fresh ID and nothing can match, so skip the round trip.
-		if m.SequenceID != m.ID {
-			deletedIDs, err := s.messageCache.DeleteScheduledBySequenceID(t.ID, m.SequenceID)
-			if err != nil {
-				return nil, err
-			}
-			// Delete attachment files for deleted scheduled messages
-			if s.attachment != nil && len(deletedIDs) > 0 {
-				if err := s.attachment.Remove(deletedIDs...); err != nil {
-					logvrm(v, r, m).Tag(tagPublish).Err(err).Warn("Error removing attachments for deleted scheduled messages")
+		if keyedReliable {
+			// The stable-key path wrote the message synchronously above and owns its receipt.
+		} else {
+			// Delete any existing scheduled message with the same sequence ID. Without a client-provided
+			// sequence ID, it is the message's own fresh ID and nothing can match, so skip the round trip.
+			if m.SequenceID != m.ID {
+				deletedIDs, err := s.messageCache.DeleteScheduledBySequenceID(t.ID, m.SequenceID)
+				if err != nil {
+					return nil, err
+				}
+				// Delete attachment files for deleted scheduled messages
+				if s.attachment != nil && len(deletedIDs) > 0 {
+					if err := s.attachment.Remove(deletedIDs...); err != nil {
+						logvrm(v, r, m).Tag(tagPublish).Err(err).Warn("Error removing attachments for deleted scheduled messages")
+					}
 				}
 			}
-		}
-		logvrm(v, r, m).Tag(tagPublish).Debug("Adding message to cache")
-		if err := s.messageCache.AddMessage(m); err != nil {
-			return nil, err
+			logvrm(v, r, m).Tag(tagPublish).Debug("Adding message to cache")
+			if err := s.messageCache.AddMessage(m); err != nil {
+				return nil, err
+			}
 		}
 	}
 	s.mu.Lock()
@@ -1233,6 +1350,9 @@ func (s *Server) handlePublishInternal(w http.ResponseWriter, r *http.Request, v
 		metrics.UnifiedPushPublishedSuccess.Inc()
 	}
 	metrics.MessagePublishDurationMillis.Set(float64(time.Since(start).Milliseconds()))
+	if publishKey != "" {
+		w.Header().Set(headerPublishID, publishKey)
+	}
 	return m, nil
 }
 
@@ -2184,7 +2304,7 @@ func (s *Server) topicsFromIDs(v *visitor, ids ...string) ([]*topic, error) {
 					return nil, errHTTPTooManyRequestsLimitTopicCreation.WithLimitDecision(d)
 				}
 			}
-			s.topics[id] = newTopic(id)
+			s.topics[id] = newTopicWithDeliveryObserver(id, s.observeTopicDelivery)
 		}
 		topics = append(topics, s.topics[id])
 	}
