@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -122,6 +123,18 @@ func parseErrorFromBytes(statusCode int, body []byte) error {
 	// Try to parse XML error; if it fails, we still have StatusCode and Body
 	_ = xml.Unmarshal(body, errResp)
 	return errResp
+}
+
+// IsNotFound reports whether err is an S3 error response with HTTP status 404
+// (NoSuchKey / NoSuchUpload / ...). It lets callers distinguish a missing object
+// from transport or permission failures without depending on the unexported
+// error type.
+func IsNotFound(err error) bool {
+	var errResp *errorResponse
+	if errors.As(err, &errResp) {
+		return errResp.StatusCode == http.StatusNotFound
+	}
+	return false
 }
 
 // canonicalURI returns the URI-encoded path for the canonical request. Each path segment is

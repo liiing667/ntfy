@@ -2553,7 +2553,7 @@ func TestServer_PublishAttachmentAndExpire(t *testing.T) {
 		content := util.RandomString(5000) // > 4096
 
 		c := newTestConfig(t, databaseURL)
-		c.AttachmentExpiryDuration = time.Millisecond // Hack
+		c.AttachmentExpiryDuration = 2 * time.Second
 		s := newTestServer(t, c)
 
 		// Publish and make sure we can retrieve it
@@ -2567,6 +2567,36 @@ func TestServer_PublishAttachmentAndExpire(t *testing.T) {
 		response = request(t, s, "GET", path, "", nil)
 		require.Equal(t, 200, response.Code)
 		require.Equal(t, content, response.Body.String())
+
+		// HEAD returns the size while the attachment is still active
+		response = request(t, s, "HEAD", path, "", nil)
+		require.Equal(t, 200, response.Code)
+		require.Equal(t, "5000", response.Header().Get("Content-Length"))
+
+		// Wait for the expiry time, but do not run cleanup yet. The physical file
+		// must remain on disk, while GET and HEAD are refused and the message no
+		// longer advertises the attachment in history.
+		waitFor(t, func() bool {
+			return time.Now().Unix() > msg.Attachment.Expires
+		})
+		require.FileExists(t, file)
+
+		// GET and HEAD must honor expiry before any bytes (or even the size) leak
+		response = request(t, s, "GET", path, "", nil)
+		require.Equal(t, 404, response.Code)
+		response = request(t, s, "HEAD", path, "", nil)
+		require.Equal(t, 404, response.Code)
+
+		// Message history keeps the message but drops the attachment metadata
+		response = request(t, s, "GET", "/mytopic/json?poll=1", "", nil)
+		require.Equal(t, 200, response.Code)
+		history := toMessages(t, response.Body.String())
+		require.NotEmpty(t, history)
+		for _, hm := range history {
+			if hm.ID == msg.ID {
+				require.Nil(t, hm.Attachment)
+			}
+		}
 
 		// Prune and makes sure it's gone. We backdate the file so sync's grace
 		// period doesn't protect it, then run the manager + sync explicitly.
@@ -6111,6 +6141,9 @@ func TestServer_StopIsBoundedWhenAStoreBlocks(t *testing.T) {
 	syncing := make(chan struct{})
 	var calls atomic.Int32
 	store, err := attachment.NewFileStore(t.TempDir(), 1024, time.Hour, func() (map[string]int64, error) {
+		// The first call happens during construction (bootstrap hydration) and
+		// must return so the store can be created. Later calls run from the sync
+		// loop, where the wedged database parks the goroutine indefinitely.
 		if calls.Add(1) > 1 {
 			close(syncing)
 			select {} // Block forever, like a query against a wedged database
@@ -6118,6 +6151,11 @@ func TestServer_StopIsBoundedWhenAStoreBlocks(t *testing.T) {
 		return map[string]int64{}, nil
 	})
 	require.Nil(t, err)
+	store.SetCloseTimeout(2 * time.Second)
+
+	// Drive the store into a wedged sync. The first periodic sync blocks forever,
+	// and Close must still be bounded while that call is in flight.
+	go func() { _ = store.Sync() }()
 	<-syncing
 	s.mu.Lock()
 	s.attachment = store
@@ -6130,7 +6168,7 @@ func TestServer_StopIsBoundedWhenAStoreBlocks(t *testing.T) {
 	}()
 	select {
 	case <-stopped:
-	case <-time.After(60 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("Stop did not return while a store was stuck")
 	}
 }

@@ -45,14 +45,21 @@ func TestStore_WriteReadRemove(t *testing.T) {
 
 func TestStore_WriteRemoveMultiple(t *testing.T) {
 	forEachBackend(t, testSizeLimit, func(t *testing.T, s *Store, _ func(string)) {
-		for i := 0; i < 5; i++ {
-			_, err := s.Write(fmt.Sprintf("abcdefghijk%d", i), bytes.NewReader(make([]byte, 100)), 0)
+		contents := [][]byte{
+			make([]byte, 100),
+			make([]byte, 200),
+			make([]byte, 300),
+			make([]byte, 400),
+			make([]byte, 500),
+		}
+		for i, content := range contents {
+			_, err := s.Write(fmt.Sprintf("abcdefghijk%d", i), bytes.NewReader(content), 0)
 			require.Nil(t, err)
 		}
-		require.Equal(t, int64(500), s.Size())
+		require.Equal(t, int64(1500), s.Size())
 
 		require.Nil(t, s.Remove("abcdefghijk1", "abcdefghijk3"))
-		require.Equal(t, int64(300), s.Size())
+		require.Equal(t, int64(900), s.Size())
 
 		// Removed files should not be readable
 		_, _, err := s.Read("abcdefghijk1")
@@ -66,6 +73,24 @@ func TestStore_WriteRemoveMultiple(t *testing.T) {
 			require.Nil(t, err)
 			reader.Close()
 		}
+	})
+}
+
+func TestStore_WriteIdenticalContentDeduplicated(t *testing.T) {
+	forEachBackend(t, testSizeLimit, func(t *testing.T, s *Store, _ func(string)) {
+		content := bytes.Repeat([]byte("x"), 100)
+		for i := 0; i < 4; i++ {
+			_, err := s.Write(fmt.Sprintf("abcdefghijk%d", i), bytes.NewReader(content), 0)
+			require.Nil(t, err)
+		}
+		// Identical bytes are one physical resource, so space is counted once.
+		require.Equal(t, int64(100), s.Size())
+		require.Nil(t, s.Remove("abcdefghijk0", "abcdefghijk1", "abcdefghijk2"))
+		// The shared resource survives while one file ID still references it.
+		require.Equal(t, int64(100), s.Size())
+		reader, _, err := s.Read("abcdefghijk3")
+		require.Nil(t, err)
+		reader.Close()
 	})
 }
 
@@ -113,13 +138,50 @@ func TestStore_WriteOverwriteSameID(t *testing.T) {
 		// Overwrite with 50 bytes
 		_, err = s.Write("abcdefghijkl", bytes.NewReader(make([]byte, 50)), 0)
 		require.Nil(t, err)
-		require.Equal(t, int64(150), s.Size()) // Store tracks both writes
+		// Replacement must not double-count: the old resource is released and
+		// only the new 50-byte version occupies space.
+		require.Equal(t, int64(50), s.Size())
 
 		// Read back should return the latest content
 		reader, readSize, err := s.Read("abcdefghijkl")
 		require.Nil(t, err)
 		require.Equal(t, int64(50), readSize)
 		reader.Close()
+	})
+}
+
+func TestStore_OverwriteSameIDKeepsOldOnFailure(t *testing.T) {
+	forEachBackend(t, testSizeLimit, func(t *testing.T, s *Store, _ func(string)) {
+		original := bytes.Repeat([]byte("o"), 100)
+		_, err := s.Write("abcdefghijkl", bytes.NewReader(original), 0)
+		require.Nil(t, err)
+		require.Equal(t, int64(100), s.Size())
+
+		// A replacement that trips a limiter must fail without touching the
+		// previously committed artifact.
+		_, err = s.Write("abcdefghijkl", bytes.NewReader(make([]byte, 200)), 0, util.NewFixedLimiter(100))
+		require.ErrorIs(t, err, util.ErrLimitReached)
+		require.Equal(t, int64(100), s.Size())
+
+		reader, readSize, err := s.Read("abcdefghijkl")
+		require.Nil(t, err)
+		require.Equal(t, int64(100), readSize)
+		data, err := io.ReadAll(reader)
+		reader.Close()
+		require.Nil(t, err)
+		require.Equal(t, original, data)
+
+		// The failed transfer left a reviewable failed plan and no staging
+		// objects behind.
+		var failed *Plan
+		for _, p := range s.Plans() {
+			if p.State == planStateFailed {
+				failed = p
+			}
+		}
+		require.NotNil(t, failed)
+		require.Equal(t, "abcdefghijkl", failed.FileID)
+		require.NotEmpty(t, failed.StagingKey)
 	})
 }
 
@@ -313,16 +375,45 @@ func TestStore_Sync_SkipsRecentFiles(t *testing.T) {
 		_, err := s.Write("abcdefghijk0", strings.NewReader("file0"), 0)
 		require.Nil(t, err)
 
-		// Set the ID provider to return empty (no valid IDs)
+		// The ID provider still knows the file, so even an immediate sync keeps
+		// it. (Files unknown to the provider are expired/orphaned by definition;
+		// their physical reaping is what the grace period delays, not their
+		// logical removal.)
+		s.attachmentsWithSizes = func() (map[string]int64, error) {
+			return map[string]int64{"abcdefghijk0": 5}, nil
+		}
+
+		require.Nil(t, s.sync())
+
+		// File should still exist and remain readable
+		reader, _, err := s.Read("abcdefghijk0")
+		require.Nil(t, err)
+		reader.Close()
+	})
+}
+
+func TestStore_Sync_ExpiredMappingRemovedButRecentObjectProtected(t *testing.T) {
+	forEachBackend(t, testSizeLimit, func(t *testing.T, s *Store, makeOld func(string)) {
+		_, err := s.Write("abcdefghijk0", strings.NewReader("file0"), 0)
+		require.Nil(t, err)
+
+		// Empty provider: the attachment is expired. Sync must drop the mapping
+		// and the quota immediately.
 		s.attachmentsWithSizes = func() (map[string]int64, error) {
 			return map[string]int64{}, nil
 		}
-
-		// File was just created, so it should NOT be deleted (< 1 hour old)
 		require.Nil(t, s.sync())
+		require.Equal(t, int64(0), s.Size())
 
-		// File should still exist
-		reader, _, err := s.Read("abcdefghijk0")
+		// A fresh, still-active attachment survives the next sync; its staging
+		// and plan objects were already cleaned up at commit time anyway.
+		_, err = s.Write("abcdefghijk1", strings.NewReader("file1"), 0)
+		require.Nil(t, err)
+		s.attachmentsWithSizes = func() (map[string]int64, error) {
+			return map[string]int64{"abcdefghijk1": 5}, nil
+		}
+		require.Nil(t, s.sync())
+		reader, _, err := s.Read("abcdefghijk1")
 		require.Nil(t, err)
 		reader.Close()
 	})

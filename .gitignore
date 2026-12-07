@@ -16,6 +16,7 @@ secrets/
 node_modules/
 .DS_Store
 __pycache__
+.cache/
 web/dev-dist/
 web/test-results/
 web/playwright-report/

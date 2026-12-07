@@ -704,6 +704,7 @@ func readMessage(rows *sql.Rows, extra ...any) (*model.Message, error) {
 	var timestamp, expires, attachmentSize, attachmentExpires int64
 	var priority int
 	var id, sequenceID, event, topic, msg, title, tagsStr, click, icon, actionsStr, attachmentName, attachmentType, attachmentURL, sender, user, contentType, encoding string
+	var attachmentDeleted bool
 	dest := []any{
 		&id,
 		&sequenceID,
@@ -723,6 +724,7 @@ func readMessage(rows *sql.Rows, extra ...any) (*model.Message, error) {
 		&attachmentSize,
 		&attachmentExpires,
 		&attachmentURL,
+		&attachmentDeleted,
 		&sender,
 		&user,
 		&contentType,
@@ -745,8 +747,13 @@ func readMessage(rows *sql.Rows, extra ...any) (*model.Message, error) {
 	if err != nil {
 		senderIP = netip.Addr{} // if no IP stored in database, return invalid address
 	}
+	// Hide internal attachments once they are expired (or marked deleted). The
+	// message itself remains in history, but the attachment must not be
+	// downloadable, size-probable or advertised through polling. External
+	// attachments (Expires == 0) have no server-side lifecycle and stay visible.
 	var att *model.Attachment
-	if attachmentName != "" && attachmentURL != "" {
+	if attachmentName != "" && attachmentURL != "" && !attachmentDeleted &&
+		(attachmentExpires == 0 || attachmentExpires > time.Now().Unix()) {
 		att = &model.Attachment{
 			Name:    attachmentName,
 			Type:    attachmentType,

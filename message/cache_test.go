@@ -335,11 +335,9 @@ func TestStore_Attachments(t *testing.T) {
 		require.Equal(t, 2, len(messages))
 
 		require.Equal(t, "flower for you", messages[0].Message)
-		require.Equal(t, "flower.jpg", messages[0].Attachment.Name)
-		require.Equal(t, "image/jpeg", messages[0].Attachment.Type)
-		require.Equal(t, int64(5000), messages[0].Attachment.Size)
-		require.Equal(t, expires1, messages[0].Attachment.Expires)
-		require.Equal(t, "https://ntfy.sh/file/AbDeFgJhal.jpg", messages[0].Attachment.URL)
+		// The attachment is expired: the message stays in history, but its
+		// attachment metadata is no longer advertised to clients.
+		require.Nil(t, messages[0].Attachment)
 		require.Equal(t, "1.2.3.4", messages[0].Sender.String())
 
 		require.Equal(t, "sending you a car", messages[1].Message)
@@ -773,7 +771,7 @@ func TestStore_AddMessages_AllFields(t *testing.T) {
 			m.Click = fmt.Sprintf("https://example.com/%d", i)
 			m.Icon = fmt.Sprintf("https://example.com/%d.png", i)
 			m.Actions = []*model.Action{{ID: fmt.Sprintf("a%d", i), Action: "view", Label: fmt.Sprintf("label %d", i), URL: "https://example.com"}}
-			m.Attachment = &model.Attachment{Name: fmt.Sprintf("file%d.txt", i), Type: "text/plain", Size: int64(10 + i), Expires: int64(2000 + i), URL: fmt.Sprintf("https://example.com/file%d.txt", i)}
+			m.Attachment = &model.Attachment{Name: fmt.Sprintf("file%d.txt", i), Type: "text/plain", Size: int64(10 + i), Expires: time.Now().Add(time.Hour).Unix(), URL: fmt.Sprintf("https://example.com/file%d.txt", i)}
 			m.Sender = netip.MustParseAddr(fmt.Sprintf("1.2.3.%d", i+1))
 			m.User = fmt.Sprintf("u_%d", i)
 			m.ContentType = "text/markdown"
@@ -799,7 +797,7 @@ func TestStore_AddMessages_AllFields(t *testing.T) {
 			require.Equal(t, fmt.Sprintf("label %d", i), m.Actions[0].Label)
 			require.Equal(t, fmt.Sprintf("file%d.txt", i), m.Attachment.Name)
 			require.Equal(t, int64(10+i), m.Attachment.Size)
-			require.Equal(t, int64(2000+i), m.Attachment.Expires)
+			require.InDelta(t, time.Now().Add(time.Hour).Unix(), m.Attachment.Expires, 5)
 			require.Equal(t, fmt.Sprintf("https://example.com/file%d.txt", i), m.Attachment.URL)
 			require.Equal(t, fmt.Sprintf("1.2.3.%d", i+1), m.Sender.String())
 			require.Equal(t, fmt.Sprintf("u_%d", i), m.User)

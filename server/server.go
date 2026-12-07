@@ -1000,6 +1000,38 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request, v *visitor) 
 		return errHTTPInternalErrorInvalidPath
 	}
 	messageID := matches[1]
+	// Resolve the message first so expiry is enforced identically for GET and
+	// HEAD: an expired or deleted attachment must return neither bytes nor its
+	// size, regardless of whether background cleanup has removed the physical
+	// file yet.
+	m, err := s.messageCache.Message(messageID)
+	if errors.Is(err, model.ErrMessageNotFound) {
+		if s.config.CacheBatchTimeout > 0 {
+			// Strange edge case: If we immediately after upload request the file (the web app does this for images),
+			// and messages are persisted asynchronously, retry fetching from the database
+			m, err = util.Retry(func() (*model.Message, error) {
+				return s.messageCache.Message(messageID)
+			}, s.config.CacheBatchTimeout, 100*time.Millisecond, 300*time.Millisecond, 600*time.Millisecond)
+		}
+		if err != nil {
+			// The message row is not visible yet because persistence is batched
+			// asynchronously. The upload itself was accepted and the file exists,
+			// so fall through to the storage read; the previous behavior of
+			// serving the immediate post-upload GET must keep working. A genuinely
+			// unknown ID is still rejected below if no stored object exists.
+			m = nil
+		}
+	} else if err != nil {
+		return err
+	}
+	if m != nil && m.Attachment == nil {
+		// The attachment has expired (or was marked deleted): the message row may
+		// still exist for history, but its bytes are no longer addressable.
+		return errHTTPNotFound.Fields(log.Context{
+			"message_id":    messageID,
+			"error_context": "attachment_expired",
+		})
+	}
 	reader, size, err := s.attachment.Read(messageID)
 	if err != nil {
 		return errHTTPNotFound.Fields(log.Context{
@@ -1013,43 +1045,24 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request, v *visitor) 
 	if r.Method == http.MethodHead {
 		return nil
 	}
-	// Find message in database, and associate bandwidth to the uploader user
-	// This is an easy way to
-	//   - avoid abuse (e.g. 1 uploader, 1k downloaders)
-	//   - and also uses the higher bandwidth limits of a paying user
-	m, err := s.messageCache.Message(messageID)
-	if errors.Is(err, model.ErrMessageNotFound) {
-		if s.config.CacheBatchTimeout > 0 {
-			// Strange edge case: If we immediately after upload request the file (the web app does this for images),
-			// and messages are persisted asynchronously, retry fetching from the database
-			m, err = util.Retry(func() (*model.Message, error) {
-				return s.messageCache.Message(messageID)
-			}, s.config.CacheBatchTimeout, 100*time.Millisecond, 300*time.Millisecond, 600*time.Millisecond)
-		}
-		if err != nil {
-			return errHTTPNotFound.Fields(log.Context{
-				"message_id":    messageID,
-				"error_context": "message_cache",
-			})
-		}
-	} else if err != nil {
-		return err
-	}
 	bandwidthVisitor := v
-	if s.userManager != nil && m.User != "" {
+	if m != nil && s.userManager != nil && m.User != "" {
 		u, err := s.userManager.UserByID(m.User)
 		if err != nil {
 			return err
 		}
 		bandwidthVisitor = s.visitor(v.IP(), u)
-	} else if m.Sender.IsValid() {
+	} else if m != nil && m.Sender.IsValid() {
 		bandwidthVisitor = s.visitor(m.Sender, nil)
 	}
 	if d := bandwidthVisitor.BandwidthAllowed(size); !d.OK {
-		return errHTTPTooManyRequestsLimitAttachmentBandwidth.With(m).WithLimitDecision(d)
+		if m != nil {
+			return errHTTPTooManyRequestsLimitAttachmentBandwidth.With(m).WithLimitDecision(d)
+		}
+		return errHTTPTooManyRequestsLimitAttachmentBandwidth.WithLimitDecision(d)
 	}
 	// Actually send file
-	if m.Attachment.Name != "" {
+	if m != nil && m.Attachment.Name != "" {
 		w.Header().Set("Content-Disposition", "attachment; filename="+strconv.Quote(m.Attachment.Name))
 	}
 	_, err = io.Copy(util.NewContentTypeWriter(w, r.URL.Path), reader)
