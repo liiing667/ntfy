@@ -48,6 +48,10 @@ const (
 var (
 	errNoRows             = errors.New("no rows found")
 	errSinceIDNeedsMarker = errors.New("since=<id> needs ResolveMarker and MessagesAfterMarker")
+
+	// ErrScheduledMessageClaimed means a scheduled message is already held by the delayed sender
+	// for delivery; modifying or withdrawing it at that point cannot change what subscribers get.
+	ErrScheduledMessageClaimed = errors.New("scheduled message has been claimed by the sender and can no longer be changed")
 )
 
 // queries holds the database-specific SQL queries
@@ -62,6 +66,7 @@ type queries struct {
 	selectMessageRowID               string
 	selectMessagesSinceID            string
 	selectMessagesSinceIDScheduled   string
+	selectScheduledBySequenceID      string
 	selectRecentRowIDs               string
 	selectMessagesAfterRowID         string
 	selectMessagesLatest             string
@@ -91,6 +96,11 @@ type Cache struct {
 	// claimTimeout is how long this node's claim on a due message holds off the others; it is a
 	// field only so tests can shorten it
 	claimTimeout time.Duration
+
+	// insertScheduledHook, when set, runs inside ReplaceScheduled's transaction after the previous
+	// plan's rows have been deleted and before the new row is inserted. Tests make the insert fail
+	// from here to prove the deletion rolls back and the previous valid plan stays in place.
+	insertScheduledHook func() error
 }
 
 // Marker is a resolved since=<mid> marker (see ResolveMarker): its row id and publish time, and
@@ -138,6 +148,13 @@ func (c *Cache) AddMessage(m *model.Message) error {
 		c.queue.Enqueue(m)
 		return nil
 	}
+	return c.addMessages([]*model.Message{m})
+}
+
+// AddMessageSync always writes the message inside its own transaction, even when asynchronous
+// batch writes are configured. Scheduled replacements use it so the new row commits (or fails)
+// inside the replace transaction, instead of being queued behind an already-deleted old plan.
+func (c *Cache) AddMessageSync(m *model.Message) error {
 	return c.addMessages([]*model.Message{m})
 }
 
@@ -506,6 +523,122 @@ func (c *Cache) DeleteScheduledBySequenceID(topic, sequenceID string) ([]string,
 		}
 		return ids, nil
 	})
+}
+
+// ScheduledMessageBySequenceID returns the still-pending (unpublished, unclaimed) scheduled
+// message for the given topic and sequence ID, or model.ErrMessageNotFound if none exists. A
+// message already claimed by the delayed sender is treated as absent: replacing or withdrawing it
+// must not silently change a notification that is being delivered.
+func (c *Cache) ScheduledMessageBySequenceID(topic, sequenceID string) (*model.Message, error) {
+	c.maybeLock()
+	defer c.maybeUnlock()
+	rows, err := c.db.Query(c.queries.selectScheduledBySequenceID, topic, sequenceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, model.ErrMessageNotFound
+	}
+	return readMessage(rows)
+}
+
+// ReplaceScheduled atomically swaps the pending scheduled message(s) with the given topic and
+// sequence ID for m. The old rows are deleted and m inserted in one transaction, so a failed
+// insert rolls the deletion back and the previous plan stays intact. It returns the IDs of the
+// replaced rows so the caller can remove their attachment files only after the commit.
+//
+// On backends with sender claims (Postgres), a row already claimed by the delayed sender blocks
+// the replacement with ErrScheduledMessageClaimed, matching the read-side rule.
+func (c *Cache) ReplaceScheduled(m *model.Message) ([]string, error) {
+	c.maybeLock()
+	defer c.maybeUnlock()
+	return db.QueryTx(c.db, func(tx *sql.Tx) ([]string, error) {
+		ids, err := c.mutableScheduledIDs(tx, m.Topic, m.SequenceID)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(c.queries.deleteScheduledBySequenceID, m.Topic, m.SequenceID); err != nil {
+			return nil, err
+		}
+		if c.insertScheduledHook != nil {
+			if err := c.insertScheduledHook(); err != nil {
+				return nil, err
+			}
+		}
+		if err := c.queries.insertMessages(tx, []*model.Message{m}); err != nil {
+			return nil, err // Rollback restores the deleted rows; the old plan survives
+		}
+		return ids, nil
+	})
+}
+
+// WithdrawScheduled deletes the still-pending scheduled message(s) for topic and sequence ID.
+// Unlike DeleteScheduledBySequenceID, it refuses to touch a row the delayed sender has already
+// claimed (Postgres): that notification is being delivered and cannot be taken back. It returns
+// the IDs of the withdrawn rows for attachment cleanup, or model.ErrMessageNotFound if there was
+// no pending plan.
+func (c *Cache) WithdrawScheduled(topic, sequenceID string) ([]string, error) {
+	c.maybeLock()
+	defer c.maybeUnlock()
+	return db.QueryTx(c.db, func(tx *sql.Tx) ([]string, error) {
+		ids, err := c.mutableScheduledIDs(tx, topic, sequenceID)
+		if err != nil {
+			return nil, err
+		} else if len(ids) == 0 {
+			return nil, model.ErrMessageNotFound
+		}
+		if _, err := tx.Exec(c.queries.deleteScheduledBySequenceID, topic, sequenceID); err != nil {
+			return nil, err
+		}
+		return ids, nil
+	})
+}
+
+// mutableScheduledIDs returns the IDs of the scheduled rows the caller is allowed to replace or
+// withdraw: the still-pending (unpublished, unclaimed) rows for topic and sequence ID. On
+// Postgres it compares the pending rows against every unpublished row for the key; a claimed row
+// among them means the delayed sender is delivering that notification, so the whole operation is
+// rejected with ErrScheduledMessageClaimed instead of silently mutating a plan in flight.
+func (c *Cache) mutableScheduledIDs(tx *sql.Tx, topic, sequenceID string) ([]string, error) {
+	rows, err := tx.Query(c.queries.selectScheduledBySequenceID, topic, sequenceID)
+	if err != nil {
+		return nil, err
+	}
+	pending, err := readMessages(rows) // Closes rows
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(pending))
+	for _, m := range pending {
+		ids = append(ids, m.ID)
+	}
+	if c.queries.claimMessagesDue == "" {
+		return ids, nil // SQLite/mem: single node, unpublished rows have no separate claim state
+	}
+	allRows, err := tx.Query(c.queries.selectScheduledMessageIDsBySeqID, topic, sequenceID)
+	if err != nil {
+		return nil, err
+	}
+	allIDs, err := readStrings(allRows)
+	if err != nil {
+		return nil, err
+	}
+	if err := allRows.Close(); err != nil {
+		return nil, err
+	}
+	if len(allIDs) > len(ids) {
+		return nil, ErrScheduledMessageClaimed // A same-sequence row is held by the delayed sender
+	}
+	return ids, nil
+}
+
+// SetInsertScheduledHookForTest installs a failure/injection hook used by ReplaceScheduled tests.
+func (c *Cache) SetInsertScheduledHookForTest(hook func() error) {
+	c.insertScheduledHook = hook
 }
 
 // ExpireMessages marks messages in the given topics as expired

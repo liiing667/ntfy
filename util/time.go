@@ -10,9 +10,10 @@ import (
 )
 
 var (
-	errInvalidDuration = errors.New("unable to parse duration")
-	errTimeInPast      = errors.New("time is in the past")
-	durationStrRegex   = regexp.MustCompile(`(?i)^(\d+)\s*(d|days?|h|hours?|m|mins?|minutes?|s|secs?|seconds?)$`)
+	errInvalidDuration  = errors.New("unable to parse duration")
+	errTimeInPast       = errors.New("time is in the past")
+	ErrDurationTooLarge = errors.New("duration overflows the representable time range")
+	durationStrRegex    = regexp.MustCompile(`(?i)^(\d+)\s*(d|days?|h|hours?|m|mins?|minutes?|s|secs?|seconds?)$`)
 )
 
 const (
@@ -32,9 +33,16 @@ func ParseFutureTime(s string, now time.Time) (time.Time, error) {
 	if err == nil {
 		return t, nil
 	}
+	var overflow error
+	if errors.Is(err, ErrDurationTooLarge) {
+		overflow = err
+	}
 	t, err = parseFromDuration(s, now)
 	if err == nil {
 		return t, nil
+	}
+	if errors.Is(err, ErrDurationTooLarge) {
+		overflow = err
 	}
 	t, err = parseRFC3339Time(s, now)
 	if err == nil {
@@ -45,6 +53,11 @@ func ParseFutureTime(s string, now time.Time) (time.Time, error) {
 	t, err = parseNaturalTime(s, now)
 	if err == nil {
 		return t, nil
+	}
+	// Preserve an overflow error from an earlier parser so callers can distinguish "unrepresentable
+	// trigger time" from a genuinely unparseable string (see ParseDuration's overflow guard).
+	if overflow != nil {
+		return time.Time{}, overflow
 	}
 	return time.Time{}, errInvalidDuration
 }
@@ -70,22 +83,31 @@ func ParseDuration(s string) (time.Duration, error) {
 	}
 	matches := durationStrRegex.FindStringSubmatch(s)
 	if matches != nil {
-		number, err := strconv.Atoi(matches[1])
+		number, err := strconv.ParseInt(matches[1], 10, 64)
 		if err != nil {
 			return 0, errInvalidDuration
 		}
+		var multiplier time.Duration
 		switch unit := matches[2][0:1]; unit {
 		case "d":
-			return time.Duration(number) * 24 * time.Hour, nil
+			multiplier = 24 * time.Hour
 		case "h":
-			return time.Duration(number) * time.Hour, nil
+			multiplier = time.Hour
 		case "m":
-			return time.Duration(number) * time.Minute, nil
+			multiplier = time.Minute
 		case "s":
-			return time.Duration(number) * time.Second, nil
+			multiplier = time.Second
 		default:
 			return 0, errInvalidDuration
 		}
+		// Guard the int64 nanosecond multiplication explicitly: without this check a value such
+		// as "9223372036854775807d" silently wrapped into a small (even negative) duration and was
+		// accepted as a one-day delay. The regex only matches non-negative numbers, so only the
+		// upper bound can trip.
+		if number > int64(maxRepresentableDuration)/int64(multiplier) {
+			return 0, ErrDurationTooLarge
+		}
+		return time.Duration(number) * multiplier, nil
 	}
 	return 0, errInvalidDuration
 }
@@ -110,20 +132,50 @@ func FormatDuration(d time.Duration) string {
 
 func parseFromDuration(s string, now time.Time) (time.Time, error) {
 	d, err := ParseDuration(s)
-	if err == nil {
-		return now.Add(d), nil
+	if err != nil {
+		return time.Time{}, err
 	}
-	return time.Time{}, errInvalidDuration
+	return addRepresentable(now, d)
 }
 
 func parseUnixTime(s string, now time.Time) (time.Time, error) {
-	t, err := strconv.Atoi(s)
+	t, err := strconv.ParseInt(s, 10, 64)
 	if err != nil {
 		return time.Time{}, err
-	} else if int64(t) < now.Unix() {
+	} else if t < now.Unix() {
 		return time.Time{}, errInvalidDuration
 	}
-	return time.Unix(int64(t), 0).UTC(), nil
+	return unixRepresentable(t)
+}
+
+// addRepresentable adds d to now and rejects results outside the range that can be stored as a
+// Unix second timestamp, so an overflowing delay cannot collapse into a near-future trigger time.
+func addRepresentable(now time.Time, d time.Duration) (time.Time, error) {
+	t := now.Add(d)
+	return unixRepresentable(t.Unix())
+}
+
+const (
+	// maxRepresentableDuration is the largest time.Duration that stays inside Go's int64
+	// nanosecond range (time.Duration itself is an int64 nanosecond count).
+	maxRepresentableDuration time.Duration = 1<<63 - 1
+
+	// From time.Time's internal bounds (see Go's time package): the wall field covers roughly
+	// 292 years around the Unix epoch. Second timestamps outside these bounds cannot be mapped
+	// to a well-defined time.Time.
+	minUnixSecond int64 = -(1 << 63) / int64(time.Second)
+	maxUnixSecond int64 = (1<<63 - 1) / int64(time.Second)
+)
+
+// unixRepresentable rejects timestamps that time.Unix cannot represent as a well-defined
+// time.Time, so an overflowing delay cannot collapse into a near-future trigger time.
+func unixRepresentable(sec int64) (time.Time, error) {
+	// time.Unix accepts any int64 second, but the resulting time.Time cannot represent dates
+	// beyond its ~292-year wall-clock range; cap at the documented bounds.
+	if sec < minUnixSecond || sec > maxUnixSecond {
+		return time.Time{}, ErrDurationTooLarge
+	}
+	return time.Unix(sec, 0).UTC(), nil
 }
 
 func parseNaturalTime(s string, now time.Time) (time.Time, error) {

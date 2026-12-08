@@ -105,6 +105,7 @@ var (
 	wsPathRegex            = regexp.MustCompile(`^/[-_A-Za-z0-9]{1,64}(,[-_A-Za-z0-9]{1,64})*/ws$`)
 	authPathRegex          = regexp.MustCompile(`^/[-_A-Za-z0-9]{1,64}(,[-_A-Za-z0-9]{1,64})*/auth$`)
 	publishPathRegex       = regexp.MustCompile(`^/[-_A-Za-z0-9]{1,64}/(publish|send|trigger)$`)
+	schedulePathRegex      = regexp.MustCompile(`^/[-_A-Za-z0-9]{1,64}/schedule$`)
 	updatePathRegex        = regexp.MustCompile(`^/[-_A-Za-z0-9]{1,64}/[-_A-Za-z0-9]{1,64}$`)
 	clearPathRegex         = regexp.MustCompile(`^/[-_A-Za-z0-9]{1,64}/[-_A-Za-z0-9]{1,64}/(read|clear)$`)
 	deletePathRegex        = regexp.MustCompile(`^/[-_A-Za-z0-9]{1,64}/[-_A-Za-z0-9]{1,64}/delete$`)
@@ -905,6 +906,8 @@ func (s *Server) handleInternal(w http.ResponseWriter, r *http.Request, v *visit
 		return s.limitRequestsWithTopic(s.authorizeTopicWrite(s.handleClear))(w, r, v)
 	} else if r.Method == http.MethodGet && publishPathRegex.MatchString(r.URL.Path) {
 		return s.limitRequestsWithTopic(s.authorizeTopicWrite(s.handlePublish))(w, r, v)
+	} else if r.Method == http.MethodGet && schedulePathRegex.MatchString(r.URL.Path) {
+		return s.limitRequestsWithTopic(s.authorizeTopicWrite(s.handleSchedulePreview))(w, r, v)
 	} else if r.Method == http.MethodGet && jsonPathRegex.MatchString(r.URL.Path) {
 		return s.limitRequests(s.authorizeTopicRead(s.handleSubscribeJSON))(w, r, v)
 	} else if r.Method == http.MethodGet && ssePathRegex.MatchString(r.URL.Path) {
@@ -1207,23 +1210,36 @@ func (s *Server) handlePublishInternal(w http.ResponseWriter, r *http.Request, v
 		logvrm(v, r, m).Tag(tagPublish).Debug("Message delayed, will process later")
 	}
 	if cache {
-		// Delete any existing scheduled message with the same sequence ID. Without a client-provided
-		// sequence ID, it is the message's own fresh ID and nothing can match, so skip the round trip.
-		if m.SequenceID != m.ID {
-			deletedIDs, err := s.messageCache.DeleteScheduledBySequenceID(t.ID, m.SequenceID)
-			if err != nil {
-				return nil, err
-			}
-			// Delete attachment files for deleted scheduled messages
-			if s.attachment != nil && len(deletedIDs) > 0 {
-				if err := s.attachment.Remove(deletedIDs...); err != nil {
-					logvrm(v, r, m).Tag(tagPublish).Err(err).Warn("Error removing attachments for deleted scheduled messages")
+		if delayed {
+			// Scheduled replacement must be atomic: the old plan and the new row swap inside one
+			// transaction, so a failed write leaves the previous plan in place instead of deleting
+			// it first and losing both. Without a client-provided sequence ID, the sequence ID is
+			// the message's own fresh ID and nothing can match.
+			if m.SequenceID != m.ID {
+				replacedIDs, err := s.messageCache.ReplaceScheduled(m)
+				if err != nil {
+					if errors.Is(err, message.ErrScheduledMessageClaimed) {
+						return nil, errHTTPConflictScheduledClaimed.With(t)
+					}
+					return nil, err
+				}
+				// Remove the replaced rows' attachments only after the replacement committed
+				if s.attachment != nil && len(replacedIDs) > 0 {
+					if err := s.attachment.Remove(replacedIDs...); err != nil {
+						logvrm(v, r, m).Tag(tagPublish).Err(err).Warn("Error removing attachments for replaced scheduled messages")
+					}
+				}
+			} else {
+				logvrm(v, r, m).Tag(tagPublish).Debug("Adding scheduled message to cache")
+				if err := s.messageCache.AddMessageSync(m); err != nil {
+					return nil, err
 				}
 			}
-		}
-		logvrm(v, r, m).Tag(tagPublish).Debug("Adding message to cache")
-		if err := s.messageCache.AddMessage(m); err != nil {
-			return nil, err
+		} else {
+			logvrm(v, r, m).Tag(tagPublish).Debug("Adding message to cache")
+			if err := s.messageCache.AddMessage(m); err != nil {
+				return nil, err
+			}
 		}
 	}
 	s.mu.Lock()
@@ -1244,6 +1260,46 @@ func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request, v *visito
 	}
 	metrics.MessagesPublishedSuccess.Inc()
 	return s.writeJSON(w, m.ForJSON())
+}
+
+// handleSchedulePreview answers a GET /<topic>/schedule request without writing anything. It
+// parses the same delay, timezone and message parameters as a real publish so the user can review
+// the concrete trigger instant (Unix timestamp and RFC3339 string), the timezone used, and the
+// still-pending scheduled notification that confirmation would replace. A claimed or already
+// published plan is reported rather than silently overwritten.
+func (s *Server) handleSchedulePreview(w http.ResponseWriter, r *http.Request, v *visitor) error {
+	t, err := fromContext[*topic](r, contextTopic)
+	if err != nil {
+		return err
+	}
+	m := model.NewDefaultMessage(t.ID, readParam(r, "m", "message"))
+	cache, _, _, _, _, _, _, e := s.parsePublishParams(r, m)
+	if e != nil {
+		return e.With(t)
+	}
+	if !cache {
+		return errHTTPBadRequestDelayNoCache.With(t)
+	}
+	if m.Time <= time.Now().Unix() {
+		return errHTTPBadRequestDelayCannotParse.With(t) // Preview only makes sense for a future trigger
+	}
+	location := time.UTC
+	if timezone := readParam(r, "x-timezone", "timezone"); timezone != "" {
+		location, err = time.LoadLocation(timezone)
+		if err != nil {
+			return errHTTPBadRequestTimezoneInvalid.With(t)
+		}
+	}
+	var replaces *model.Message
+	if m.SequenceID != m.ID {
+		existing, err := s.messageCache.ScheduledMessageBySequenceID(t.ID, m.SequenceID)
+		if err != nil && !errors.Is(err, model.ErrMessageNotFound) {
+			return err
+		} else if err == nil {
+			replaces = existing
+		}
+	}
+	return s.writeJSON(w, model.NewScheduledPlanPreview(m, location, replaces))
 }
 
 func (s *Server) handlePublishMatrix(w http.ResponseWriter, r *http.Request, v *visitor) error {
@@ -1300,22 +1356,28 @@ func (s *Server) handleActionMessage(w http.ResponseWriter, r *http.Request, v *
 	m.Sender = v.IP()
 	m.User = v.MaybeUserID()
 	m.Expires = time.Unix(m.Time, 0).Add(v.Limits().MessageExpiryDuration).Unix()
+	if event == model.MessageDeleteEvent {
+		// Withdraw any still-pending scheduled message with the same sequence ID before announcing
+		// the delete to subscribers. A plan the delayed sender has already claimed is being
+		// delivered: the withdraw cannot take it back and gets an explicit conflict instead of
+		// broadcasting a misleading "deleted" notification that the storage layer rejects.
+		withdrawnIDs, err := s.messageCache.WithdrawScheduled(t.ID, sequenceID)
+		if err != nil && !errors.Is(err, model.ErrMessageNotFound) {
+			if errors.Is(err, message.ErrScheduledMessageClaimed) {
+				return errHTTPConflictScheduledClaimed.With(t)
+			}
+			return err
+		}
+		// Delete attachment files for withdrawn scheduled messages
+		if s.attachment != nil && len(withdrawnIDs) > 0 {
+			if err := s.attachment.Remove(withdrawnIDs...); err != nil {
+				logvrm(v, r, m).Tag(tagPublish).Err(err).Warn("Error removing attachments for withdrawn scheduled messages")
+			}
+		}
+	}
 	// Publish to subscribers, Firebase (for Android clients), and web push endpoints
 	if err := s.dispatch(v, t, m, dispatchOpts{firebase: true, webPush: true}); err != nil {
 		return err
-	}
-	if event == model.MessageDeleteEvent {
-		// Delete any existing scheduled message with the same sequence ID
-		deletedIDs, err := s.messageCache.DeleteScheduledBySequenceID(t.ID, sequenceID)
-		if err != nil {
-			return err
-		}
-		// Delete attachment files for deleted scheduled messages
-		if s.attachment != nil && len(deletedIDs) > 0 {
-			if err := s.attachment.Remove(deletedIDs...); err != nil {
-				logvrm(v, r, m).Tag(tagPublish).Err(err).Warn("Error removing attachments for deleted scheduled messages")
-			}
-		}
 	}
 	// Add to message cache
 	if err := s.messageCache.AddMessage(m); err != nil {
@@ -1506,7 +1568,9 @@ func (s *Server) parsePublishParams(r *http.Request, m *model.Message) (cache bo
 			now = now.In(location)
 		}
 		delay, err := util.ParseFutureTime(delayStr, now)
-		if err != nil {
+		if errors.Is(err, util.ErrDurationTooLarge) {
+			return false, false, "", "", "", false, "", errHTTPBadRequestDelayUnrepresentable
+		} else if err != nil {
 			return false, false, "", "", "", false, "", errHTTPBadRequestDelayCannotParse
 		} else if delay.Unix() < time.Now().Add(s.config.MessageDelayMin).Unix() {
 			return false, false, "", "", "", false, "", errHTTPBadRequestDelayTooSmall
