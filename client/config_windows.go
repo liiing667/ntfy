@@ -10,5 +10,6 @@ import (
 func init() {
 	if configDir, err := os.UserConfigDir(); err == nil {
 		DefaultConfigFile = filepath.Join(configDir, "ntfy", "client.yml")
+		DefaultStateFile = filepath.Join(configDir, "ntfy", "state.json")
 	}
 }

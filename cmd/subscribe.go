@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/urfave/cli/v2"
 	"heckel.io/ntfy/v2/client"
@@ -18,9 +19,32 @@ func init() {
 	commands = append(commands, cmdSubscribe)
 }
 
+// newSubscribeClient builds the client used by subscribe. It is a package variable so tests can
+// swap in a client with a short reconnect delay without changing production defaults. The stop
+// channel, when non-nil, is closed by tests to terminate the long-lived subscribe loop cleanly;
+// in production it is nil and the command runs until the process is signalled.
+var newSubscribeClient = func(conf *client.Config, stop <-chan struct{}) *client.Client {
+	c := client.New(conf)
+	if stop != nil {
+		go func() {
+			<-stop
+			// Closing every active subscription stops its stream and ends doSubscribe's wait
+			// group without relying on the process to exit.
+			for _, id := range c.ActiveSubscriptionIDs() {
+				c.Unsubscribe(id)
+			}
+		}()
+	}
+	return c
+}
+
+// subscribeStop is nil in production. Tests set and close it to tear down the subscribe loop.
+var subscribeStop <-chan struct{}
+
 var flagsSubscribe = append(
 	append([]cli.Flag{}, flagsDefault...),
 	&cli.StringFlag{Name: "config", Aliases: []string{"c"}, Usage: "client config file"},
+	&cli.StringFlag{Name: "state", Usage: "subscription state file (confirmed positions and gaps)", EnvVars: []string{"NTFY_STATE_FILE"}},
 	&cli.StringFlag{Name: "since", Aliases: []string{"s"}, Usage: "return events since `SINCE` (Unix timestamp, or all)"},
 	&cli.StringFlag{Name: "user", Aliases: []string{"u"}, EnvVars: []string{"NTFY_USER"}, Usage: "username[:password] used to auth against the server"},
 	&cli.StringFlag{Name: "token", Aliases: []string{"k"}, EnvVars: []string{"NTFY_TOKEN"}, Usage: "access token used to auth against the server"},
@@ -88,7 +112,7 @@ func execSubscribe(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	cl := client.New(conf)
+	cl := newSubscribeClient(conf, subscribeStop)
 	since := c.String("since")
 	user := c.String("user")
 	token := c.String("token")
@@ -149,72 +173,249 @@ func execSubscribe(c *cli.Context) error {
 
 func doPoll(c *cli.Context, cl *client.Client, conf *client.Config, topic, command string, options ...client.SubscribeOption) error {
 	for _, s := range conf.Subscribe { // may be nil
+		pollOptions := append(make([]client.SubscribeOption, 0), options...)
 		if auth := maybeAddAuthHeader(s, conf); auth != nil {
-			options = append(options, auth)
+			pollOptions = append(pollOptions, auth)
 		}
-		if err := doPollSingle(c, cl, s.Topic, s.Command, options...); err != nil {
+		// Filters are applied locally for the same reason as in doSubscribe: a server-side
+		// filter charges non-matching messages against the replay budget and can hide older
+		// matching messages.
+		if err := doPollSingleFiltered(c, cl, s.Topic, s.Command, s.If, pollOptions...); err != nil {
 			return err
 		}
 	}
 	if topic != "" {
-		if err := doPollSingle(c, cl, topic, command, options...); err != nil {
+		if err := doPollSingleFiltered(c, cl, topic, command, nil, options...); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func doPollSingle(c *cli.Context, cl *client.Client, topic, command string, options ...client.SubscribeOption) error {
+func doPollSingleFiltered(c *cli.Context, cl *client.Client, topic, command string, filters map[string]string, options ...client.SubscribeOption) error {
 	messages, err := cl.Poll(topic, options...)
 	if err != nil {
 		return err
 	}
 	for _, m := range messages {
+		if !messageMatchesFilters(m, filters) {
+			continue
+		}
 		printMessageOrRunCommand(c, m, command)
 	}
 	return nil
 }
 
 func doSubscribe(c *cli.Context, cl *client.Client, conf *client.Config, topic, command string, options ...client.SubscribeOption) error {
-	cmds := make(map[string]string)    // Subscription ID -> command
+	specs := make([]subscriptionSpec, 0)
+	topicOptions := make(map[string][]client.SubscribeOption)
 	for _, s := range conf.Subscribe { // May be nil
-		topicOptions := append(make([]client.SubscribeOption, 0), options...)
-		for filter, value := range s.If {
-			topicOptions = append(topicOptions, client.WithFilter(filter, value))
-		}
-
+		// Filters are applied locally instead of being sent to the server. A server-side filter
+		// charges filtered-out (non-matching) messages against the replay budget, so a burst of
+		// non-matching messages can exhaust the budget and an older matching message is never
+		// returned. Local filtering always sees the full replay and cannot lose a match.
+		opts := append(make([]client.SubscribeOption, 0), options...)
 		if auth := maybeAddAuthHeader(s, conf); auth != nil {
-			topicOptions = append(topicOptions, auth)
+			opts = append(opts, auth)
 		}
 
-		subscriptionID, err := cl.Subscribe(s.Topic, topicOptions...)
-		if err != nil {
-			return err
+		command := s.Command
+		if command == "" {
+			command = conf.DefaultCommand
 		}
-		if s.Command != "" {
-			cmds[subscriptionID] = s.Command
-		} else if conf.DefaultCommand != "" {
-			cmds[subscriptionID] = conf.DefaultCommand
-		} else {
-			cmds[subscriptionID] = ""
-		}
+		specs = append(specs, subscriptionSpec{topic: s.Topic, command: command, filters: s.If})
+		topicOptions[s.Topic] = opts
 	}
 	if topic != "" {
-		subscriptionID, err := cl.Subscribe(topic, options...)
+		specs = append(specs, subscriptionSpec{topic: topic, command: command})
+		topicOptions[topic] = append(make([]client.SubscribeOption, 0), options...)
+	}
+
+	// The state file is the durable "confirmed" position. It survives reconnects and process
+	// restarts, unlike the in-memory receive buffer, and is the single source for the resume
+	// cursor of each topic.
+	stateFile := c.String("state")
+	if stateFile == "" {
+		stateFile = client.DefaultStateFile
+	}
+	store, err := client.NewStateStore(stateFile)
+	if err != nil {
+		return err
+	}
+
+	var wg sync.WaitGroup
+	for _, spec := range specs {
+		opts := topicOptions[spec.topic]
+		cursor := store.Cursor(spec.topic)
+		if cursor != nil {
+			// A persisted cursor overrides --since: "resume from the confirmed position" would be
+			// meaningless if an option could silently move the starting point elsewhere.
+			opts = stripSinceOptions(opts)
+			if gap := store.TopicState(spec.topic); gap != nil && gap.Gap {
+				log.Warn("%s Subscription state records a history gap: some messages before ID %s may have been missed",
+					spec.topic, cursor.MessageID)
+			}
+		}
+		subscriptionID, err := cl.SubscribeWithCursor(spec.topic, cursor, opts...)
 		if err != nil {
 			return err
 		}
-		cmds[subscriptionID] = command
+		wg.Add(1)
+		go func(spec subscriptionSpec, subscriptionID string) {
+			defer wg.Done()
+			runSubscription(c, cl, store, spec, subscriptionID)
+		}(spec, subscriptionID)
 	}
-	for m := range cl.Messages {
-		cmd, ok := cmds[m.SubscriptionID]
-		if !ok {
+	wg.Wait()
+	return nil
+}
+
+// subscriptionSpec describes one configured subscription: its topic (also the state key), the
+// command to run and the locally applied message filters.
+type subscriptionSpec struct {
+	topic   string // Topic as given on the CLI / in the config; also the state key
+	command string
+	filters map[string]string // Applied client-side; see messageMatchesFilters
+}
+
+// runSubscription consumes one subscription until its channel is closed (Unsubscribe or process
+// exit). The receive loop blocks on a slow consumer instead of dropping messages: every message
+// stays either buffered in the per-subscription channel or, after Ack, is backed by the persisted
+// cursor, so a slow command can never lose the basis for its confirmation.
+func runSubscription(c *cli.Context, cl *client.Client, store *client.StateStore, spec subscriptionSpec, subscriptionID string) {
+	msgChan := cl.SubscriptionMessages(subscriptionID)
+	errChan := cl.SubscriptionError(subscriptionID)
+	gapReported := make(map[string]struct{})
+	for {
+		select {
+		case err, ok := <-errChan:
+			if !ok {
+				errChan = nil
+				continue
+			}
+			if errors.Is(err, client.ErrMessageHistoryTruncated) {
+				log.Warn("%s %s", spec.topic, err.Error())
+				if err := store.MarkGap(spec.topic); err != nil {
+					log.Warn("%s Cannot persist gap marker: %s", spec.topic, err.Error())
+				}
+			} else {
+				log.Warn("%s %s", spec.topic, err.Error())
+			}
+		case m, ok := <-msgChan:
+			if !ok {
+				return
+			}
+			truncated := m.Truncated
+			if m.Truncated {
+				if _, seen := gapReported[m.ID]; !seen {
+					log.Warn("%s History gap before message %s: at least one message was expired or truncated and was not delivered",
+						spec.topic, m.ID)
+					gapReported[m.ID] = struct{}{}
+				}
+				if err := store.MarkGap(spec.topic); err != nil {
+					log.Warn("%s Cannot persist gap marker: %s", spec.topic, err.Error())
+				}
+			}
+			if !messageMatchesFilters(m, spec.filters) {
+				// Non-matching messages still advance the position: they were delivered and must
+				// not be replayed after a restart. Only the command is skipped.
+				confirmMessage(cl, store, spec.topic, subscriptionID, m, truncated)
+				continue
+			}
+			log.Debug("%s Dispatching received message: %s", logMessagePrefix(m), m.Raw)
+			printMessageOrRunCommand(c, m, spec.command)
+			// The command has run (a failed run is logged by runCommand). Confirming only now
+			// means the persisted cursor never passes an unhandled message. At-least-once replay
+			// plus client-side dedup means a restart after a crash mid-command re-runs at most
+			// that one command, never skips one.
+			confirmMessage(cl, store, spec.topic, subscriptionID, m, truncated)
+		}
+	}
+}
+
+func confirmMessage(cl *client.Client, store *client.StateStore, topic, subscriptionID string, m *client.Message, truncated bool) {
+	cl.Ack(subscriptionID, m.ID, m.Time)
+	var err error
+	if truncated {
+		// Keep the gap marker on the very message that follows the missing history; it is only
+		// cleared once a subsequent, complete message is confirmed.
+		err = store.Confirm(topic, m.ID, m.Time)
+	} else {
+		err = store.ConfirmAndClearGap(topic, m.ID, m.Time)
+	}
+	if err != nil {
+		log.Warn("%s Cannot persist confirmed position at %s: %s", topic, m.ID, err.Error())
+	}
+}
+
+// stripSinceOptions removes caller-provided WithSince options when a persisted cursor takes over.
+func stripSinceOptions(options []client.SubscribeOption) []client.SubscribeOption {
+	filtered := make([]client.SubscribeOption, 0, len(options))
+	for _, option := range options {
+		if client.IsSinceOption(option) {
 			continue
 		}
-		log.Debug("%s Dispatching received message: %s", logMessagePrefix(m), m.Raw)
-		printMessageOrRunCommand(c, m, cmd)
+		filtered = append(filtered, option)
 	}
-	return nil
+	return filtered
+}
+
+// messageMatchesFilters applies the "if:" filters of a config subscription locally. "priority" is
+// a comma-separated OR list of priority names/numbers, "tags" a comma-separated AND list, and
+// "message"/"title" must match exactly, mirroring the server's query filters.
+func messageMatchesFilters(m *client.Message, filters map[string]string) bool {
+	for key, value := range filters {
+		switch strings.ToLower(key) {
+		case "priority", "prio", "p":
+			if !priorityMatches(m.Priority, value) {
+				return false
+			}
+		case "tags", "tag", "ta":
+			for _, tag := range strings.Split(value, ",") {
+				if tag = strings.TrimSpace(tag); tag != "" && !containsString(m.Tags, tag) {
+					return false
+				}
+			}
+		case "message", "m":
+			if m.Message != value {
+				return false
+			}
+		case "title", "t":
+			if m.Title != value {
+				return false
+			}
+		default:
+			log.Warn("Ignoring unknown filter %q", key)
+		}
+	}
+	return true
+}
+
+func priorityMatches(messagePriority int, filter string) bool {
+	for _, part := range strings.Split(filter, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		p, err := util.ParsePriority(part)
+		if err != nil {
+			log.Warn("Invalid priority filter %q: %s", part, err.Error())
+			continue
+		}
+		if p == messagePriority {
+			return true
+		}
+	}
+	return false
+}
+
+func containsString(list []string, want string) bool {
+	for _, v := range list {
+		if v == want {
+			return true
+		}
+	}
+	return false
 }
 
 func maybeAddAuthHeader(s client.Subscribe, conf *client.Config) client.SubscribeOption {

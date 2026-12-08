@@ -127,8 +127,17 @@ func WithNoFirebase() PublishOption {
 // WithSince limits the number of messages returned from the server. The parameter since can be a Unix
 // timestamp (see WithSinceUnixTime), a duration (WithSinceDuration) the word "all" (see WithSinceAll).
 func WithSince(since string) SubscribeOption {
-	return WithQueryParam("since", since)
+	param := WithQueryParam("since", since)
+	return func(r *http.Request) error {
+		// Marker for IsSinceOption; a real request never carries this internal header.
+		r.Header.Set(internalSinceOptionHeader, "1")
+		return param(r)
+	}
 }
+
+// internalSinceOptionHeader is set on a throwaway request by the option created in WithSince so
+// IsSinceOption can recognize it. The header is never sent over the wire.
+const internalSinceOptionHeader = "X-Ntfy-Internal-Since-Option"
 
 // WithSinceAll instructs the server to return all messages for the given topic from the server
 func WithSinceAll() SubscribeOption {

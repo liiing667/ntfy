@@ -14,6 +14,9 @@ const (
 // DefaultConfigFile is the default path to the client config file (set in config_*.go)
 var DefaultConfigFile string
 
+// DefaultStateFile is the default path to the persisted subscription state file (set in config_*.go)
+var DefaultStateFile string
+
 // Config is the config struct for a Client
 type Config struct {
 	DefaultHost     string      `yaml:"default-host"`

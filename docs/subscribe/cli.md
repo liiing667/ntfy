@@ -273,6 +273,37 @@ will be used, otherwise, the subscription settings will override the defaults.
     Because the `default-user`, `default-password`, and `default-token` will be sent for each topic that does not have its own username/password (even if the topic does not
     require authentication), be sure that the servers/topics you subscribe to use HTTPS to prevent leaking the username and password.
 
+### Reliable delivery and resuming from a confirmed position
+The `ntfy subscribe` command keeps three positions separate for every topic:
+
+* **received** — every message the server stream handed the client,
+* **delivered** — messages handed to your command (or printed as JSON) that have not been confirmed yet, and
+* **confirmed** — the newest message whose command has finished successfully.
+
+Only the confirmed position is persisted. It is written to a state file (default
+`~/.config/ntfy/state.json`, `/var/lib/ntfy/client-state.json` for root; override with `--state`
+or `NTFY_STATE_FILE`) atomically after each message is handled. On a reconnect or a full process
+restart, the client reopens the topic with `since=<confirmed message ID>`, so messages that were
+received but never fully handled are replayed rather than lost. The server may redeliver a
+message during such a replay; the client deduplicates by message ID, so your command runs **at
+most once per message** and never silently skips one.
+
+A slow consumer does not lose the basis for its confirmation: each subscription has its own
+buffered channel, and the receive loop applies backpressure instead of dropping messages.
+Cancelling a subscription stops its stream immediately, and messages that arrive while the old
+connection is winding down are discarded rather than executed.
+
+The `if:` filters from the config are applied **locally** in the client rather than sent to the
+server. A server-side filter would count filtered-out (non-matching) messages against the replay
+budget, allowing a burst of non-matching messages to push an older matching message out of the
+returned history. Local filtering always inspects the full replay.
+
+If the server cannot replay the complete history after the confirmed position — because the
+replay budget was exceeded, or the marker/history has expired or been trimmed — the client does
+not silently jump over the gap. It logs an explicit history-gap warning, marks the following
+message, and records the gap in the state file (cleared on the next successful confirmation) so
+the warning survives a restart.
+
 ### Using the systemd service
 You can use the `ntfy-client` systemd services to subscribe to multiple topics just like in the example above.
 
