@@ -38,8 +38,9 @@ type topicSubscriber struct {
 	user         *user.User // The user as of subscribing, nil if anonymous; lets a re-check authorize without the database
 	subscriber   subscriber
 	cancel       func()
-	subscribedAt time.Time     // When it subscribed; what went out before, it missed
-	sent         chan struct{} // Closed when the last batch of sends to this subscriber is done; the next one waits for it
+	subscribedAt time.Time            // When it subscribed; what went out before, it missed
+	sent         chan struct{}        // Closed when the last batch of sends to this subscriber is done; the next one waits for it
+	sentIDs      map[string]time.Time // Recent message IDs claimed for this connection and their claim time; the replay/live/tail race ledger
 }
 
 // userID returns the subscriber's user ID, or "" if anonymous
@@ -79,9 +80,36 @@ func (t *topic) Subscribe(s subscriber, u *user.User, cancel func()) (subscriber
 		subscriber:   s,
 		cancel:       cancel,
 		subscribedAt: time.Now(),
+		sentIDs:      make(map[string]time.Time),
 	}
 	t.lastAccess = time.Now()
 	return subscriberID
+}
+
+// ClaimReplay records that a cache replay is about to deliver m to subscriberID.
+// Live fan-out and the tail claim the same per-connection ID ledger under t.mu, so
+// a replay cannot race with a tail/live copy and hand the same ID to one connection
+// twice. It returns false if that subscriber already claimed the message.
+func (t *topic) ClaimReplay(subscriberID int, m *model.Message) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s := t.subscribers[subscriberID]
+	if s == nil {
+		return false
+	}
+	return s.claimDeliveryLocked(m.ID)
+}
+
+// claimDeliveryLocked marks id as claimed for this subscriber. All callers hold t.mu.
+func (s *topicSubscriber) claimDeliveryLocked(id string) bool {
+	if s.sentIDs == nil {
+		s.sentIDs = make(map[string]time.Time)
+	}
+	if _, ok := s.sentIDs[id]; ok {
+		return false
+	}
+	s.sentIDs[id] = time.Now()
+	return true
 }
 
 // DeliveredAt returns when the message went out to this topic's subscribers, if it did recently
@@ -101,6 +129,13 @@ func (t *topic) ExpireDelivered() {
 	for id, at := range t.delivered {
 		if at.Before(cutoff) {
 			delete(t.delivered, id)
+		}
+	}
+	for _, s := range t.subscribers {
+		for id, at := range s.sentIDs {
+			if at.Before(cutoff) {
+				delete(s.sentIDs, id)
+			}
 		}
 	}
 }
@@ -157,9 +192,16 @@ func (t *topic) deliver(v *visitor, messages []*model.Message) int {
 	for _, m := range messages {
 		at, ok := t.delivered[m.ID]
 		for _, s := range t.subscribers {
-			if !ok || !s.subscribedAt.Before(at) {
-				pending[s] = append(pending[s], m)
+			// The timestamp rule preserves the reconnect catch-up semantics for messages
+			// that went out before this subscription existed. The per-subscriber ledger
+			// then makes replay, live fan-out and tail mutually exclusive for one connection.
+			if ok && s.subscribedAt.Before(at) {
+				continue
 			}
+			if !s.claimDeliveryLocked(m.ID) {
+				continue
+			}
+			pending[s] = append(pending[s], m)
 		}
 		t.delivered[m.ID] = now
 	}

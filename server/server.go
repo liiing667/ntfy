@@ -1760,7 +1760,7 @@ func (s *Server) handleSubscribeHTTP(w http.ResponseWriter, r *http.Request, v *
 			t.Keepalive()
 		}
 		meterPollBandwidth = true
-		return s.sendOldMessages(w, topics, since, scheduled, v, sub)
+		return s.sendOldMessages(w, topics, since, scheduled, v, sub, nil)
 	}
 	w.Header().Set("Incremental", "?1") // Ask proxies to forward the stream without buffering (RFC 10036)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1786,7 +1786,7 @@ func (s *Server) handleSubscribeHTTP(w http.ResponseWriter, r *http.Request, v *
 	if err := sub(v, model.NewOpenMessage(topicsStr)); err != nil { // Send out open message
 		return err
 	}
-	if err := s.sendOldMessages(w, topics, since, scheduled, v, sub); err != nil {
+	if err := s.sendOldMessages(w, topics, since, scheduled, v, sub, subscriberIDs); err != nil {
 		return err
 	}
 	for {
@@ -1923,7 +1923,7 @@ func (s *Server) handleSubscribeWS(w http.ResponseWriter, r *http.Request, v *vi
 		for _, t := range topics {
 			t.Keepalive()
 		}
-		return s.sendOldMessages(w, topics, since, scheduled, v, sub)
+		return s.sendOldMessages(w, topics, since, scheduled, v, sub, nil)
 	}
 	if testHookBeforeSubscribe != nil {
 		testHookBeforeSubscribe()
@@ -1946,7 +1946,7 @@ func (s *Server) handleSubscribeWS(w http.ResponseWriter, r *http.Request, v *vi
 	if err := sub(v, model.NewOpenMessage(topicsStr)); err != nil { // Send out open message
 		return err
 	}
-	if err := s.sendOldMessages(w, topics, since, scheduled, v, sub); err != nil {
+	if err := s.sendOldMessages(w, topics, since, scheduled, v, sub, subscriberIDs); err != nil {
 		return err
 	}
 	err = g.Wait()
@@ -2041,9 +2041,25 @@ func (s *Server) maybeSetRateVisitors(r *http.Request, v *visitor, topics []*top
 
 // sendOldMessages selects old messages from the messageCache and calls sub for each of them. It uses since as the
 // marker, returning only messages that are newer than the marker.
-func (s *Server) sendOldMessages(w http.ResponseWriter, topics []*topic, since model.SinceMarker, scheduled bool, v *visitor, sub subscriber) error {
+//
+// replaySubscriberIDs is parallel to topics for an open stream. When non-nil, each replay
+// message is claimed on its topic subscriber before being written, so a concurrent live
+// fan-out or tail read cannot deliver the same ID to that connection a second time. Poll
+// requests pass nil because they have no topic subscription and return after the replay.
+func (s *Server) sendOldMessages(w http.ResponseWriter, topics []*topic, since model.SinceMarker, scheduled bool, v *visitor, sub subscriber, replaySubscriberIDs []int) error {
 	if since.IsNone() {
 		return nil
+	}
+	topicByID := make(map[string]*topic, len(topics))
+	subscriberIDByTopic := make(map[string]int, len(topics))
+	if replaySubscriberIDs != nil {
+		if len(replaySubscriberIDs) != len(topics) {
+			return fmt.Errorf("internal error: replay subscriber IDs for %d topics but got %d", len(topics), len(replaySubscriberIDs))
+		}
+		for i, t := range topics {
+			topicByID[t.ID] = t
+			subscriberIDByTopic[t.ID] = replaySubscriberIDs[i]
+		}
 	}
 	var marker *message.Marker
 	if since.IsID() {
@@ -2080,6 +2096,15 @@ func (s *Server) sendOldMessages(w http.ResponseWriter, topics []*topic, since m
 		w.Header().Set("X-Messages-Truncated", "1")
 	}
 	for _, m := range messages {
+		if replaySubscriberIDs != nil {
+			t := topicByID[m.Topic]
+			if t == nil {
+				return fmt.Errorf("internal error: replayed message %s for unknown topic %q", m.ID, m.Topic)
+			}
+			if !t.ClaimReplay(subscriberIDByTopic[m.Topic], m) {
+				continue // Already claimed by live fan-out or the tail for this connection
+			}
+		}
 		if err := sub(v, m); err != nil {
 			return err
 		}
